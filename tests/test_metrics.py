@@ -41,9 +41,16 @@ def test_gate1_pass_and_fail_conditions():
     hf = [0.715] * 20
     ms = [0.55] * 18 + [0.75, 0.75]  # 18/20 wins (90%)
 
-    res_pass = evaluate_gate1(vllm, hf, ms, mean_latency_s=1.8)
+    res_pass = evaluate_gate1(
+        vllm, hf, ms, mean_latency_s=1.8, median_latency_s=1.5, split_half_r=[0.85] * 20
+    )
     assert res_pass.passed is True
-    assert "PASS" in res_pass.format_summary()
+    assert res_pass.median_latency_s == 1.5
+    assert np.isclose(res_pass.mean_split_half_r, 0.85)
+    summary = res_pass.format_summary()
+    assert "PASS" in summary
+    assert "Median latency" in summary
+    assert "Mean split-half ceiling" in summary
 
     # Parity violation (> 0.015) triggers FAIL
     res_fail_parity = evaluate_gate1(vllm, [0.68] * 20, ms, mean_latency_s=1.8)
@@ -59,6 +66,9 @@ def test_gate1_pass_and_fail_conditions():
     true_mat = np.array([[1.0, -1.0, 0.5, -0.5], [2.0, -2.0, 0.1, -0.1]])
     pred_mat = true_mat * 0.95
     ms_mat = np.array([[0.1, 0.2, 0.1, 0.2], [0.1, 0.2, 0.1, 0.2]])
-    rows = evaluate_perturbation_predictions(["Drug1", "Drug2"], pred_mat, true_mat, ms_mat, top_k_deg=4)
+    rows = evaluate_perturbation_predictions(
+        ["Drug1", "Drug2"], pred_mat, true_mat, ms_mat, top_k_deg=4, split_half_r=[0.88, 0.91]
+    )
     assert len(rows) == 2
     assert all(r["beats_mean_shift"] for r in rows)
+    assert rows[0]["split_half_r"] == 0.88

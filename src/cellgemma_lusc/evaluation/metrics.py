@@ -23,6 +23,8 @@ class Gate1Result:
     win_rate_fraction: float
     mean_latency_s: float
     checks: dict[str, bool]
+    median_latency_s: float | None = None
+    mean_split_half_r: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -35,10 +37,18 @@ class Gate1Result:
             f"vLLM mean Pearson Delta  : {self.vllm_mean_pearson_delta:.4f} (check: {self.checks['min_pearson_delta']})",
             f"HF mean Pearson Delta    : {self.hf_mean_pearson_delta:.4f}",
             f"Mean-Shift Pearson Delta : {self.mean_shift_pearson_delta:.4f}",
-            f"Win rate vs Mean-Shift   : {self.wins_vs_mean_shift}/{self.total_drugs} ({self.win_rate_fraction:.1%}) (check: {self.checks['min_win_rate']})",
-            f"Mean latency / gen (s)   : {self.mean_latency_s:.3f}s (check: {self.checks['max_latency']})",
-            "=========================================================",
         ]
+        if self.mean_split_half_r is not None:
+            lines.append(f"Mean split-half ceiling  : {self.mean_split_half_r:.4f}")
+        lines.extend(
+            [
+                f"Win rate vs Mean-Shift   : {self.wins_vs_mean_shift}/{self.total_drugs} ({self.win_rate_fraction:.1%}) (check: {self.checks['min_win_rate']})",
+                f"Mean latency / gen (s)   : {self.mean_latency_s:.3f}s (check: {self.checks['max_latency']})",
+            ]
+        )
+        if self.median_latency_s is not None:
+            lines.append(f"Median latency / gen (s) : {self.median_latency_s:.3f}s")
+        lines.append("=========================================================")
         return "\n".join(lines)
 
 
@@ -185,6 +195,7 @@ def evaluate_perturbation_predictions(
     true_deltas: np.ndarray,
     mean_shift_deltas: np.ndarray,
     top_k_deg: int = 50,
+    split_half_r: Sequence[float] | np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate a batch of perturbations against ground truth and the Mean-Shift baseline."""
     preds = np.asarray(pred_deltas, dtype=np.float64)
@@ -192,23 +203,25 @@ def evaluate_perturbation_predictions(
     means = np.asarray(mean_shift_deltas, dtype=np.float64)
     if not (len(names) == preds.shape[0] == trues.shape[0] == means.shape[0]):
         raise ValueError("Input lengths must match across names, pred, true, and mean_shift deltas.")
+    sh_arr = None if split_half_r is None else np.asarray(split_half_r, dtype=np.float64).ravel()
 
     rows: list[dict[str, Any]] = []
     for idx, name in enumerate(names):
         r_model = pearson_delta(preds[idx], trues[idx])
         r_ms = pearson_delta(means[idx], trues[idx])
-        rows.append(
-            {
-                "perturbation": str(name),
-                "pearson_delta": r_model,
-                "mean_shift_pearson_delta": r_ms,
-                "delta_over_mean_shift": r_model - r_ms,
-                "beats_mean_shift": bool(r_model > r_ms),
-                f"top{top_k_deg}_deg_r2": top_k_deg_r2(preds[idx], trues[idx], k=top_k_deg),
-                f"top{top_k_deg}_de_spearman": de_spearman_lfc(preds[idx], trues[idx], k=top_k_deg),
-                f"top{top_k_deg}_dir_match": directional_match(preds[idx], trues[idx], k=top_k_deg),
-            }
-        )
+        row: dict[str, Any] = {
+            "perturbation": str(name),
+            "pearson_delta": r_model,
+            "mean_shift_pearson_delta": r_ms,
+            "delta_over_mean_shift": r_model - r_ms,
+            "beats_mean_shift": bool(r_model > r_ms),
+            f"top{top_k_deg}_deg_r2": top_k_deg_r2(preds[idx], trues[idx], k=top_k_deg),
+            f"top{top_k_deg}_de_spearman": de_spearman_lfc(preds[idx], trues[idx], k=top_k_deg),
+            f"top{top_k_deg}_dir_match": directional_match(preds[idx], trues[idx], k=top_k_deg),
+        }
+        if sh_arr is not None and idx < sh_arr.size:
+            row["split_half_r"] = float(sh_arr[idx])
+        rows.append(row)
     return rows
 
 
@@ -221,6 +234,8 @@ def evaluate_gate1(
     min_pearson_delta: float = 0.65,
     min_win_fraction: float = 0.80,
     max_latency_s: float = 2.5,
+    median_latency_s: float | None = None,
+    split_half_r: Sequence[float] | np.ndarray | None = None,
 ) -> Gate1Result:
     """Evaluate Week 1 Gate 1 Go/No-Go criteria before scaling to Tiers 1-4."""
     vllm_arr = np.asarray(vllm_pearsons, dtype=np.float64)
@@ -235,6 +250,13 @@ def evaluate_gate1(
     ms_mean = float(np.mean(ms_arr))
 
     wins, total, win_frac = win_rate(vllm_arr, ms_arr)
+
+    mean_sh: float | None = None
+    if split_half_r is not None:
+        valid_sh = np.asarray(split_half_r, dtype=np.float64)
+        valid_sh = valid_sh[np.isfinite(valid_sh)]
+        if valid_sh.size > 0:
+            mean_sh = float(np.mean(valid_sh))
 
     checks = {
         "vllm_hf_parity": parity_diff <= float(max_parity_diff),
@@ -253,4 +275,6 @@ def evaluate_gate1(
         win_rate_fraction=win_frac,
         mean_latency_s=float(mean_latency_s),
         checks=checks,
+        median_latency_s=None if median_latency_s is None else float(median_latency_s),
+        mean_split_half_r=mean_sh,
     )

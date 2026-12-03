@@ -1,22 +1,38 @@
-"""Streaming extraction and CellGemma preprocessing for Tahoe-100M SW 900 (CVCL_1731)."""
+"""Fast PyArrow cross-plate extraction and CellGemma preprocessing for Tahoe-100M SW 900 (CVCL_1731)."""
 
 from __future__ import annotations
 
 import json
 import re
+import shutil
+import tempfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
 import numpy as np
 from huggingface_hub import hf_hub_download
+from scipy.stats import pearsonr
 
 SW900_CELL_LINE_ID = "CVCL_1731"
 CONTROL_DRUG_NAME = "DMSO_TF"
 DEFAULT_PSEUDOBULK_K = 20
 TAHOE_LIBRARY_SCALE = 1543.0
 TAHOE_HF_DATASET = "tahoebio/Tahoe-100M"
+TAHOE_NUM_SHARDS = 3388
+
+# Verified high-dose (5.0 uM) plate shard bands in tahoebio/Tahoe-100M (3,388 shards total).
+# Shards within each plate are interleaved across ~60+ samples including plate-matched DMSO_TF,
+# so reading 25-40 shards per 5.0 uM plate yields hundreds of SW 900 cells per drug + 1,000+ controls.
+HIGH_DOSE_PLATE_SHARD_RANGES: dict[str, tuple[int, int]] = {
+    "plate3": (3160, 3388),   # 5.0 uM (Sapanisertib, Trametinib, Panobinostat, Bortezomib, etc.)
+    "plate6": (495, 725),     # 5.0 uM
+    "plate9": (1225, 1460),   # 5.0 uM
+    "plate12": (1970, 2200),  # 5.0 uM
+    "plate14": (2695, 2810),  # 5.0 uM
+}
 
 
 @dataclass
@@ -33,6 +49,7 @@ class TahoeSW900SmokeBundle:
     effect_l2: np.ndarray  # shape: (n_conditions,)
     n_pert_cells: np.ndarray  # shape: (n_conditions,)
     n_ctrl_cells: np.ndarray  # shape: (n_conditions,)
+    split_half_r: np.ndarray | None = None  # shape: (n_conditions,), raw disjoint split-half Pearson Δ
 
 
 def strip_cls_marker(
@@ -54,7 +71,6 @@ def strip_cls_marker(
     if expr_arr.size > 0 and float(expr_arr[0]) < 0.0:
         gene_arr = gene_arr[1:]
         expr_arr = expr_arr[1:]
-    # Guard against any remaining negative sentinel entries
     if expr_arr.size > 0 and np.any(expr_arr < 0.0):
         valid = expr_arr >= 0.0
         gene_arr = gene_arr[valid]
@@ -116,41 +132,118 @@ def build_micro_pseudobulks(
     return normalize_tahoe_expression(summed, target_sum=target_sum)
 
 
+def compute_split_half_ceiling(
+    pert_pseudobulks: np.ndarray,
+    ctrl_pseudobulks: np.ndarray,
+    seed: int = 42,
+    spearman_brown: bool = False,
+) -> float:
+    """Compute disjoint split-half Pearson Δ reliability ceiling between two halves of cells.
+
+    Splits both perturbed and control micro-pseudobulks into two disjoint halves (A, B)
+    and computes `pearsonr(mean(pert_A) - mean(ctrl_A), mean(pert_B) - mean(ctrl_B))`.
+    Optionally applies Spearman-Brown correction `2r / (1 + r)` when `spearman_brown=True`.
+    """
+    p = np.asarray(pert_pseudobulks, dtype=np.float64)
+    c = np.asarray(ctrl_pseudobulks, dtype=np.float64)
+    if p.ndim != 2 or c.ndim != 2 or p.shape[0] < 2 or c.shape[0] < 2:
+        return 0.0
+
+    rng = np.random.default_rng(seed)
+    p_perm = rng.permutation(p.shape[0])
+    c_perm = rng.permutation(c.shape[0])
+    p_mid = p.shape[0] // 2
+    c_mid = c.shape[0] // 2
+
+    delta_a = p[p_perm[:p_mid]].mean(axis=0) - c[c_perm[:c_mid]].mean(axis=0)
+    delta_b = p[p_perm[p_mid : 2 * p_mid]].mean(axis=0) - c[c_perm[c_mid : 2 * c_mid]].mean(axis=0)
+
+    if np.std(delta_a) == 0.0 or np.std(delta_b) == 0.0:
+        return 0.0
+    r_val, _ = pearsonr(delta_a, delta_b)
+    r = float(0.0 if np.isnan(r_val) else r_val)
+    if spearman_brown and r > 0.0:
+        return float((2.0 * r) / (1.0 + r))
+    return r
+
+
 def select_top_active_drugs(
     drug_profiles: Mapping[tuple[str, str], np.ndarray],
     control_profiles_by_plate: Mapping[str, np.ndarray],
     top_n: int = 20,
     cell_counts: Mapping[tuple[str, str], int] | None = None,
     min_cells: int = DEFAULT_PSEUDOBULK_K,
+    ctrl_counts_by_plate: Mapping[str, int] | None = None,
+    min_ctrl_cells: int = 0,
+    split_half_scores: Mapping[tuple[str, str], float] | None = None,
+    min_split_half_r: float = 0.0,
+    valid_smiles_drugs: set[str] | None = None,
 ) -> list[tuple[str, str, float]]:
-    """Select the top-`N` most transcriptionally active `(plate, drug)` conditions.
+    """Select the top-`N` transcriptionally active `(plate, drug)` conditions.
 
-    Activity is ranked by Euclidean L2 shift `||mean_pert - mean_ctrl||_2` against the
-    plate-matched `DMSO_TF` control profile. Returns `(plate, drug, effect_l2)` tuples
-    sorted descending by activity, choosing at most one entry per unique drug name
-    (the plate/dose with strongest reproducible shift).
+    When `split_half_scores` is provided, filters out noisy/inert drugs below
+    `min_split_half_r` (and low-cell-count conditions below `min_cells` / `min_ctrl_cells`)
+    and ranks active perturbations by signal-weighted magnitude `split_half_r * effect_l2`
+    (falling back gracefully to remaining candidates if fewer than `top_n` pass the strict
+    `min_split_half_r` threshold). Keeps at most one entry per normalized unique drug name.
     """
-    best_per_drug: dict[str, tuple[str, str, float]] = {}
-    for (plate, drug), pert_vec in drug_profiles.items():
-        if drug == CONTROL_DRUG_NAME:
+    candidates_strict: dict[str, tuple[str, str, float, float]] = {}
+    candidates_fallback: dict[str, tuple[str, str, float, float]] = {}
+
+    for (plate, raw_drug), pert_vec in drug_profiles.items():
+        drug = str(raw_drug).strip()
+        if not drug or drug == CONTROL_DRUG_NAME:
             continue
         if plate not in control_profiles_by_plate:
             continue
-        if cell_counts is not None and cell_counts.get((plate, drug), 0) < min_cells:
+        if valid_smiles_drugs is not None and drug not in valid_smiles_drugs:
             continue
+        if cell_counts is not None and cell_counts.get((plate, raw_drug), 0) < min_cells:
+            continue
+        if (
+            ctrl_counts_by_plate is not None
+            and ctrl_counts_by_plate.get(plate, 0) < min_ctrl_cells
+        ):
+            continue
+
         ctrl_vec = np.asarray(control_profiles_by_plate[plate], dtype=np.float32)
         delta = np.asarray(pert_vec, dtype=np.float32) - ctrl_vec
-        score = float(np.linalg.norm(delta))
-        prev = best_per_drug.get(drug)
-        if prev is None or score > prev[2]:
-            best_per_drug[drug] = (plate, drug, score)
+        effect_l2 = float(np.linalg.norm(delta))
 
-    ranked = sorted(best_per_drug.values(), key=lambda item: (-item[2], item[1]))
-    return ranked[:top_n]
+        if split_half_scores is not None:
+            sh_r = float(split_half_scores.get((plate, raw_drug), 0.0))
+            rank_score = max(0.0, sh_r) * effect_l2
+            entry = (plate, drug, effect_l2, rank_score)
+            if sh_r >= float(min_split_half_r):
+                prev = candidates_strict.get(drug)
+                if prev is None or rank_score > prev[3]:
+                    candidates_strict[drug] = entry
+            else:
+                prev_fb = candidates_fallback.get(drug)
+                if prev_fb is None or rank_score > prev_fb[3]:
+                    candidates_fallback[drug] = entry
+        else:
+            entry = (plate, drug, effect_l2, effect_l2)
+            prev = candidates_strict.get(drug)
+            if prev is None or effect_l2 > prev[3]:
+                candidates_strict[drug] = entry
+
+    ranked_strict = sorted(candidates_strict.values(), key=lambda item: (-item[3], item[1]))
+    chosen = list(ranked_strict[:top_n])
+
+    if len(chosen) < top_n and candidates_fallback:
+        chosen_drugs = {d for _, d, _, _ in chosen}
+        ranked_fb = sorted(
+            (v for d, v in candidates_fallback.items() if d not in chosen_drugs),
+            key=lambda item: (-item[3], item[1]),
+        )
+        chosen.extend(ranked_fb[: top_n - len(chosen)])
+
+    return [(plate, drug, effect_l2) for plate, drug, effect_l2, _ in chosen]
 
 
 def _parse_concentration_um(drugname_drugconc: str) -> float:
-    """Parse Tahoe `drugname_drugconc` string (e.g. `[('Trametinib', 0.5, 'uM')]`) to uM."""
+    """Parse Tahoe `drugname_drugconc` string (e.g. `[('Trametinib', 5.0, 'uM')]`) to uM."""
     match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*['\"]?\s*,\s*['\"]?(uM|nM|mM)", drugname_drugconc)
     if not match:
         return 0.5
@@ -174,6 +267,11 @@ def save_smoke_bundle(bundle: TahoeSW900SmokeBundle, path: str | Path) -> Path:
         "smiles": bundle.smiles,
         "concentrations_um": bundle.concentrations_um,
     }
+    split_half_arr = (
+        np.asarray(bundle.split_half_r, dtype=np.float32)
+        if bundle.split_half_r is not None
+        else np.full(len(bundle.drug_names), np.nan, dtype=np.float32)
+    )
     np.savez_compressed(
         out_path,
         metadata_json=np.array(json.dumps(metadata)),
@@ -182,15 +280,22 @@ def save_smoke_bundle(bundle: TahoeSW900SmokeBundle, path: str | Path) -> Path:
         effect_l2=bundle.effect_l2.astype(np.float32),
         n_pert_cells=bundle.n_pert_cells.astype(np.int32),
         n_ctrl_cells=bundle.n_ctrl_cells.astype(np.int32),
+        split_half_r=split_half_arr,
     )
     return out_path
 
 
 def load_smoke_bundle(path: str | Path) -> TahoeSW900SmokeBundle:
-    """Load a previously cached SW 900 `.npz` bundle."""
+    """Load a previously cached SW 900 `.npz` bundle (backward-compatible with v1 bundles)."""
     in_path = Path(path)
     with np.load(in_path, allow_pickle=False) as data:
         metadata = json.loads(str(data["metadata_json"].item()))
+        n_drugs = len(metadata["drug_names"])
+        split_half_r = (
+            np.asarray(data["split_half_r"], dtype=np.float32)
+            if "split_half_r" in data.files
+            else np.full(n_drugs, np.nan, dtype=np.float32)
+        )
         return TahoeSW900SmokeBundle(
             genes=list(metadata["genes"]),
             drug_names=list(metadata["drug_names"]),
@@ -202,31 +307,36 @@ def load_smoke_bundle(path: str | Path) -> TahoeSW900SmokeBundle:
             effect_l2=np.asarray(data["effect_l2"], dtype=np.float32),
             n_pert_cells=np.asarray(data["n_pert_cells"], dtype=np.int32),
             n_ctrl_cells=np.asarray(data["n_ctrl_cells"], dtype=np.int32),
+            split_half_r=split_half_r,
         )
 
 
-def stream_sw900_subset(
+def select_plate_shard_indices(
+    plates: Sequence[str] = ("plate3", "plate6"),
+    shards_per_plate: int = 30,
+) -> list[int]:
+    """Choose evenly spaced shard indices across the requested high-dose Tahoe plates."""
+    indices: list[int] = []
+    for plate in plates:
+        if plate not in HIGH_DOSE_PLATE_SHARD_RANGES:
+            raise ValueError(
+                f"Unknown high-dose plate {plate!r}. Expected one of {sorted(HIGH_DOSE_PLATE_SHARD_RANGES)}."
+            )
+        start, end = HIGH_DOSE_PLATE_SHARD_RANGES[plate]
+        span = end - start
+        count = min(int(shards_per_plate), span)
+        # Take evenly spaced indices across the plate band (always capturing DMSO_TF shards near tail)
+        picked = np.linspace(start, end - 1, num=count, dtype=int).tolist()
+        indices.extend(picked)
+    return sorted(set(indices))
+
+
+def _load_tahoe_metadata(
     target_genes: Sequence[str],
-    cache_path: str | Path | None = None,
-    top_n_drugs: int = 20,
-    pseudobulk_k: int = DEFAULT_PSEUDOBULK_K,
-    max_cells_per_condition: int = 100,
-    max_stream_rows: int = 250_000,
-    seed: int = 42,
     hf_token: str | None = None,
-) -> TahoeSW900SmokeBundle:
-    """Stream `SW 900` (`CVCL_1731`) cells from `tahoebio/Tahoe-100M` without downloading 338 GB.
-
-    Downloads Tahoe metadata tables (<2 MB), streams `expression_data` rows matching
-    `CVCL_1731`, strictly strips index-0 negative CLS tokens, constructs plate-matched
-    `k=20` micro-pseudobulks (`S=1,543` + `log1p`), selects the `top_n_drugs` most active
-    compounds, and caches the compact `.npz` bundle to `cache_path` if supplied.
-    """
-    if cache_path is not None and Path(cache_path).exists():
-        return load_smoke_bundle(cache_path)
-
+) -> tuple[list[str], dict[int, int], dict[str, str], dict[str, str], dict[str, float]]:
+    """Download tiny (<2 MB) Tahoe metadata parquets and build normalized lookup tables."""
     import pandas as pd
-    from datasets import load_dataset
 
     gene_meta_path = hf_hub_download(
         TAHOE_HF_DATASET,
@@ -265,57 +375,149 @@ def stream_sw900_subset(
     if "drug" in drug_df.columns and "canonical_smiles" in drug_df.columns:
         for d_name, smi in zip(drug_df["drug"], drug_df["canonical_smiles"]):
             if pd.notna(d_name) and pd.notna(smi):
-                drug_to_smiles[str(d_name)] = str(smi)
+                cleaned_drug = str(d_name).strip()
+                cleaned_smi = str(smi).strip()
+                if cleaned_drug and cleaned_smi:
+                    drug_to_smiles[cleaned_drug] = cleaned_smi
 
     sample_to_plate: dict[str, str] = {}
     sample_to_conc: dict[str, float] = {}
     if "sample" in sample_df.columns and "plate" in sample_df.columns:
         for _, srow in sample_df.iterrows():
-            s_id = str(srow["sample"])
-            sample_to_plate[s_id] = str(srow["plate"])
+            s_id = str(srow["sample"]).strip()
+            sample_to_plate[s_id] = str(srow["plate"]).strip()
             if "drugname_drugconc" in sample_df.columns and pd.notna(srow["drugname_drugconc"]):
                 sample_to_conc[s_id] = _parse_concentration_um(str(srow["drugname_drugconc"]))
 
-    ds = load_dataset(
-        TAHOE_HF_DATASET,
-        name="expression_data",
-        split="train",
-        streaming=True,
-        token=hf_token,
+    return genes_upper, token_to_target_idx, drug_to_smiles, sample_to_plate, sample_to_conc
+
+
+def _fetch_and_filter_shard(
+    shard_idx: int,
+    tmp_dir: Path,
+    hf_token: str | None = None,
+    cleanup_shard: bool = True,
+) -> list[tuple[str, str, list[int], list[float]]]:
+    """Download one Tahoe parquet shard, pushdown-filter `CVCL_1731` via PyArrow, and clean up."""
+    import pyarrow.parquet as pq
+
+    rel_path = f"data/train-{shard_idx:05d}-of-{TAHOE_NUM_SHARDS:05d}.parquet"
+    local_path = Path(
+        hf_hub_download(
+            TAHOE_HF_DATASET,
+            rel_path,
+            repo_type="dataset",
+            local_dir=str(tmp_dir),
+            token=hf_token,
+        )
+    )
+    try:
+        tbl = pq.read_table(
+            local_path,
+            columns=["genes", "expressions", "drug", "sample", "cell_line_id"],
+            filters=[("cell_line_id", "==", SW900_CELL_LINE_ID)],
+        )
+        rows: list[tuple[str, str, list[int], list[float]]] = []
+        if tbl.num_rows > 0:
+            samples = tbl["sample"].to_pylist()
+            drugs = tbl["drug"].to_pylist()
+            genes_col = tbl["genes"].to_pylist()
+            exprs_col = tbl["expressions"].to_pylist()
+            for sample_id, drug, g_list, e_list in zip(samples, drugs, genes_col, exprs_col):
+                drug_clean = str(drug or "").strip()
+                if not drug_clean:
+                    continue
+                rows.append((str(sample_id or "").strip(), drug_clean, g_list, e_list))
+        return rows
+    finally:
+        if cleanup_shard and local_path.exists():
+            try:
+                local_path.unlink()
+            except OSError:
+                pass
+
+
+def extract_sw900_active_subset(
+    target_genes: Sequence[str],
+    cache_path: str | Path | None = None,
+    top_n_drugs: int = 20,
+    plates: Sequence[str] = ("plate3", "plate6"),
+    shards_per_plate: int = 30,
+    shard_indices: Sequence[int] | None = None,
+    pseudobulk_k: int = DEFAULT_PSEUDOBULK_K,
+    min_cells: int = 100,
+    min_ctrl_cells: int = 200,
+    min_split_half_r: float = 0.50,
+    max_cells_per_condition: int | None = None,
+    num_workers: int = 6,
+    seed: int = 42,
+    hf_token: str | None = None,
+) -> TahoeSW900SmokeBundle:
+    """Extract high-SNR, cross-plate active `SW 900` (`CVCL_1731`) drugs via PyArrow pushdown.
+
+    Downloads shards across high-dose (`5.0 uM`) Tahoe plates in parallel, filters solely
+    `cell_line_id == 'CVCL_1731'` using PyArrow Parquet pushdown, strips the negative row-0
+    CLS token, aggregates ALL extracted cells per condition (`max_cells_per_condition=None`)
+    into `k=20` micro-pseudobulks (`S = 1,543` + `log1p`), computes each drug's disjoint
+    split-half reliability ceiling `split_half_r`, filters out inert/low-cell perturbations,
+    and caches the compact `.npz` bundle to `cache_path`.
+    """
+    if cache_path is not None and Path(cache_path).exists():
+        return load_smoke_bundle(cache_path)
+
+    from tqdm.auto import tqdm
+
+    (
+        genes_upper,
+        token_to_target_idx,
+        drug_to_smiles,
+        sample_to_plate,
+        sample_to_conc,
+    ) = _load_tahoe_metadata(target_genes=target_genes, hf_token=hf_token)
+
+    shards = (
+        sorted(set(int(i) for i in shard_indices))
+        if shard_indices is not None
+        else select_plate_shard_indices(plates=plates, shards_per_plate=shards_per_plate)
     )
 
     n_genes = len(genes_upper)
     cell_buckets: dict[tuple[str, str], list[np.ndarray]] = defaultdict(list)
     conc_by_key: dict[tuple[str, str], float] = {}
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tahoe_sw900_shards_"))
 
-    scanned = 0
-    for row in ds:
-        scanned += 1
-        if scanned > max_stream_rows:
-            break
-        if row.get("cell_line_id") != SW900_CELL_LINE_ID:
-            continue
-        sample_id = str(row.get("sample", ""))
-        plate = str(row.get("plate") or sample_to_plate.get(sample_id, "unknown"))
-        drug = str(row.get("drug", ""))
-        if not drug:
-            continue
-        key = (plate, drug)
-        if len(cell_buckets[key]) >= max_cells_per_condition:
-            continue
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, int(num_workers))) as pool:
+            futures = {
+                pool.submit(_fetch_and_filter_shard, idx, tmp_dir, hf_token, True): idx
+                for idx in shards
+            }
+            for fut in tqdm(as_completed(futures), total=len(futures), desc="Tahoe SW900 shards"):
+                shard_rows = fut.result()
+                for sample_id, drug_clean, g_list, e_list in shard_rows:
+                    plate = sample_to_plate.get(sample_id, "unknown")
+                    key = (plate, drug_clean)
+                    if (
+                        max_cells_per_condition is not None
+                        and len(cell_buckets[key]) >= max_cells_per_condition
+                    ):
+                        continue
+                    gene_ids, expr_vals = strip_cls_marker(g_list, e_list)
+                    vec = np.zeros(n_genes, dtype=np.float32)
+                    for gid, val in zip(gene_ids.tolist(), expr_vals.tolist()):
+                        col = token_to_target_idx.get(gid)
+                        if col is not None:
+                            vec[col] += float(val)
+                    cell_buckets[key].append(vec)
+                    if key not in conc_by_key and sample_id in sample_to_conc:
+                        conc_by_key[key] = sample_to_conc[sample_id]
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        gene_ids, expr_vals = strip_cls_marker(row["genes"], row["expressions"])
-        vec = np.zeros(n_genes, dtype=np.float32)
-        for gid, val in zip(gene_ids.tolist(), expr_vals.tolist()):
-            col = token_to_target_idx.get(gid)
-            if col is not None:
-                vec[col] += float(val)
-        cell_buckets[key].append(vec)
-        if key not in conc_by_key and sample_id in sample_to_conc:
-            conc_by_key[key] = sample_to_conc[sample_id]
-
+    ctrl_pbs_by_plate: dict[str, np.ndarray] = {}
     ctrl_by_plate: dict[str, np.ndarray] = {}
     ctrl_counts_by_plate: dict[str, int] = {}
+    pert_pbs_by_key: dict[tuple[str, str], np.ndarray] = {}
     pert_by_key: dict[tuple[str, str], np.ndarray] = {}
     cell_counts: dict[tuple[str, str], int] = {}
 
@@ -326,28 +528,42 @@ def stream_sw900_subset(
         pbs = build_micro_pseudobulks(mat, k=pseudobulk_k, seed=seed)
         mean_pb = pbs.mean(axis=0)
         if drug == CONTROL_DRUG_NAME:
+            ctrl_pbs_by_plate[plate] = pbs
             ctrl_by_plate[plate] = mean_pb
             ctrl_counts_by_plate[plate] = len(vecs)
         else:
+            pert_pbs_by_key[(plate, drug)] = pbs
             pert_by_key[(plate, drug)] = mean_pb
             cell_counts[(plate, drug)] = len(vecs)
+
+    split_half_scores: dict[tuple[str, str], float] = {}
+    for (plate, drug), pert_pbs in pert_pbs_by_key.items():
+        if plate in ctrl_pbs_by_plate:
+            split_half_scores[(plate, drug)] = compute_split_half_ceiling(
+                pert_pbs, ctrl_pbs_by_plate[plate], seed=seed, spearman_brown=False
+            )
 
     selected = select_top_active_drugs(
         drug_profiles=pert_by_key,
         control_profiles_by_plate=ctrl_by_plate,
         top_n=top_n_drugs,
         cell_counts=cell_counts,
-        min_cells=pseudobulk_k,
+        min_cells=min_cells,
+        ctrl_counts_by_plate=ctrl_counts_by_plate,
+        min_ctrl_cells=min_ctrl_cells,
+        split_half_scores=split_half_scores,
+        min_split_half_r=min_split_half_r,
+        valid_smiles_drugs=set(drug_to_smiles.keys()),
     )
     if not selected:
         raise RuntimeError(
-            f"No SW 900 ({SW900_CELL_LINE_ID}) drug conditions with >= {pseudobulk_k} cells and "
-            f"plate-matched {CONTROL_DRUG_NAME} controls found within max_stream_rows={max_stream_rows}. "
-            "Increase max_stream_rows or use plate-indexed shards."
+            f"No SW 900 ({SW900_CELL_LINE_ID}) drug conditions with >= {min_cells} cells and "
+            f"plate-matched {CONTROL_DRUG_NAME} (>= {min_ctrl_cells} cells) found across "
+            f"{len(shards)} shards. Increase shards_per_plate or lower min_cells."
         )
 
     drug_names: list[str] = []
-    plates: list[str] = []
+    out_plates: list[str] = []
     smiles_list: list[str] = []
     concs: list[float] = []
     ctrl_rows: list[np.ndarray] = []
@@ -355,22 +571,24 @@ def stream_sw900_subset(
     effects: list[float] = []
     n_pert_arr: list[int] = []
     n_ctrl_arr: list[int] = []
+    sh_arr: list[float] = []
 
     for plate, drug, score in selected:
         drug_names.append(drug)
-        plates.append(plate)
+        out_plates.append(plate)
         smiles_list.append(drug_to_smiles.get(drug, ""))
-        concs.append(conc_by_key.get((plate, drug), 0.5))
+        concs.append(conc_by_key.get((plate, drug), 5.0))
         ctrl_rows.append(ctrl_by_plate[plate])
         pert_rows.append(pert_by_key[(plate, drug)])
         effects.append(score)
         n_pert_arr.append(cell_counts[(plate, drug)])
         n_ctrl_arr.append(ctrl_counts_by_plate[plate])
+        sh_arr.append(split_half_scores.get((plate, drug), float("nan")))
 
     bundle = TahoeSW900SmokeBundle(
         genes=genes_upper,
         drug_names=drug_names,
-        plates=plates,
+        plates=out_plates,
         smiles=smiles_list,
         concentrations_um=concs,
         ctrl_expr=np.stack(ctrl_rows, axis=0),
@@ -378,7 +596,41 @@ def stream_sw900_subset(
         effect_l2=np.asarray(effects, dtype=np.float32),
         n_pert_cells=np.asarray(n_pert_arr, dtype=np.int32),
         n_ctrl_cells=np.asarray(n_ctrl_arr, dtype=np.int32),
+        split_half_r=np.asarray(sh_arr, dtype=np.float32),
     )
     if cache_path is not None:
         save_smoke_bundle(bundle, cache_path)
     return bundle
+
+
+def stream_sw900_subset(
+    target_genes: Sequence[str],
+    cache_path: str | Path | None = None,
+    top_n_drugs: int = 20,
+    pseudobulk_k: int = DEFAULT_PSEUDOBULK_K,
+    max_cells_per_condition: int | None = None,
+    plates: Sequence[str] = ("plate3", "plate6"),
+    shards_per_plate: int = 30,
+    min_cells: int = 100,
+    min_ctrl_cells: int = 200,
+    min_split_half_r: float = 0.50,
+    num_workers: int = 6,
+    seed: int = 42,
+    hf_token: str | None = None,
+) -> TahoeSW900SmokeBundle:
+    """High-SNR PyArrow entry point for `SW 900` (`CVCL_1731`) extraction (Week 1 & Tier 1)."""
+    return extract_sw900_active_subset(
+        target_genes=target_genes,
+        cache_path=cache_path,
+        top_n_drugs=top_n_drugs,
+        plates=plates,
+        shards_per_plate=shards_per_plate,
+        pseudobulk_k=pseudobulk_k,
+        min_cells=min_cells,
+        min_ctrl_cells=min_ctrl_cells,
+        min_split_half_r=min_split_half_r,
+        max_cells_per_condition=max_cells_per_condition,
+        num_workers=num_workers,
+        seed=seed,
+        hf_token=hf_token,
+    )

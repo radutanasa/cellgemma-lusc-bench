@@ -25,7 +25,10 @@ def test_run_week1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
     args_default = parser.parse_args([])
     assert args_default.model_id == "google/cellgemma-e4b"
     assert args_default.top_n_drugs == 20
-    assert args_default.parity_n_drugs == 20
+    assert args_default.parity_n_drugs == 5
+    assert args_default.vllm_chunk_size == 5
+    assert args_default.shards_per_plate == 30
+    assert args_default.enforce_eager is False
     assert args_default.num_repeats == 5
     assert args_default.max_new_tokens == 8192
     assert args_default.auto_unassign is False

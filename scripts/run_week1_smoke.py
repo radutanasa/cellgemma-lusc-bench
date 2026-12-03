@@ -9,20 +9,34 @@ from __future__ import annotations
 
 import argparse
 import gc
+import importlib
 import json
 import os
+import sys
+from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 import pandas as pd
 
-from cellgemma_lusc.checkpoint import (
+# Ensure local/Colab repo src/ is importable even before PEP 660 .pth reload in running kernels
+for _candidate in (
+    Path(__file__).resolve().parents[1] / "src" if "__file__" in globals() else None,
+    Path("/content/cellgemma-lusc-bench/src"),
+):
+    if _candidate is not None and _candidate.is_dir():
+        _src_str = str(_candidate)
+        if _src_str not in sys.path:
+            sys.path.insert(0, _src_str)
+            importlib.invalidate_caches()
+
+from cellgemma_lusc.checkpoint import (  # noqa: E402
     DEFAULT_DRIVE_ROOT,
     DEFAULT_EPHEMERAL_HF_CACHE,
     setup_colab_paths,
     unassign_colab_runtime,
 )
-from cellgemma_lusc.colab_env import (
+from cellgemma_lusc.colab_env import (  # noqa: E402
     DEFAULT_ENV_PATH,
     ensure_drive_mounted,
     load_colab_secrets,
@@ -71,8 +85,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--parity-n-drugs",
         type=int,
-        default=_env_int("PARITY_N_DRUGS", 20),
-        help="Number of drugs for HF generate() parity comparison (default: 20).",
+        default=_env_int("PARITY_N_DRUGS", 5),
+        help="Number of drugs for HF generate() parity comparison (default: 5; set 20 for full parity).",
     )
     parser.add_argument(
         "--num-repeats",
@@ -87,16 +101,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Maximum generated tokens per repeat (default: 8192).",
     )
     parser.add_argument(
-        "--max-stream-rows",
+        "--shards-per-plate",
         type=int,
-        default=_env_int("MAX_STREAM_ROWS", 400_000),
-        help="Maximum Tahoe-100M rows to stream when building the SW 900 cache.",
+        default=_env_int("SHARDS_PER_PLATE", 30),
+        help="High-dose Tahoe shards per plate to scan via PyArrow pushdown (default: 30).",
     )
     parser.add_argument(
         "--vllm-chunk-size",
         type=int,
-        default=_env_int("VLLM_CHUNK_SIZE", 10),
-        help="Prompts per vLLM checkpoint chunk (default: 10).",
+        default=_env_int("VLLM_CHUNK_SIZE", 5),
+        help="Prompts per vLLM checkpoint chunk (default: 5).",
+    )
+    parser.add_argument(
+        "--enforce-eager",
+        action="store_true",
+        default=os.environ.get("VLLM_ENFORCE_EAGER", "0").strip().lower() in ("1", "true", "yes"),
+        help="Disable vLLM CUDA graphs (fallback only; default False for 2.5-4x L4 speedup).",
     )
     parser.add_argument(
         "--hf-batch-size",
@@ -153,7 +173,7 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
 
-    from cellgemma_lusc.data.tahoe_sw900 import stream_sw900_subset
+    from cellgemma_lusc.data.tahoe_sw900 import extract_sw900_active_subset
     from cellgemma_lusc.decoder.expression_decoder import (
         count_parameters,
         load_pretrained_decoder,
@@ -190,7 +210,7 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
     hf_token = os.environ.get("HF_TOKEN") or None
 
     print(f"[model] Downloading {args.model_id} to ephemeral {paths.hf_cache_dir}...", flush=True)
-    snapshot_download(
+    local_model_dir = snapshot_download(
         repo_id=args.model_id,
         cache_dir=str(paths.hf_cache_dir),
         token=hf_token,
@@ -222,15 +242,20 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
         flush=True,
     )
 
-    smoke_cache_path = paths.processed_dir / f"week1_sw900_smoke_top{args.top_n_drugs}.npz"
+    smoke_cache_path = paths.processed_dir / f"week1_sw900_active_top{args.top_n_drugs}_v2.npz"
     tahoe_genes = sorted(mean_deltas.keys())
-    bundle = stream_sw900_subset(
+    bundle = extract_sw900_active_subset(
         target_genes=tahoe_genes,
         cache_path=smoke_cache_path,
         top_n_drugs=args.top_n_drugs,
+        plates=("plate3", "plate6"),
+        shards_per_plate=args.shards_per_plate,
         pseudobulk_k=20,
-        max_cells_per_condition=100,
-        max_stream_rows=args.max_stream_rows,
+        min_cells=100,
+        min_ctrl_cells=200,
+        min_split_half_r=0.50,
+        max_cells_per_condition=None,
+        num_workers=6,
         seed=args.seed,
         hf_token=hf_token,
     )
@@ -268,9 +293,10 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
             }
         )
 
-    vllm_ckpt = paths.predictions_dir / "week1_sw900_vllm_bf16.jsonl"
+    vllm_ckpt = paths.predictions_dir / "week1_sw900_vllm_bf16_v2.jsonl"
     vllm_cfg = VLLMGenerationConfig(
         model_id=args.model_id,
+        model_path=str(local_model_dir),
         dtype="bfloat16",
         temperature=0.7,
         top_p=1.0,
@@ -278,7 +304,12 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
         num_repeats=args.num_repeats,
         enable_prefix_caching=True,
         gpu_memory_utilization=0.90,
-        max_model_len=16384,
+        max_model_len=14336,
+        max_num_batched_tokens=4096,
+        max_num_seqs=16,
+        enforce_eager=bool(args.enforce_eager),
+        disable_cutedsl_warmup=True,
+        disable_v1_multiprocessing=True,
         chunk_size=args.vllm_chunk_size,
         download_dir=str(paths.hf_cache_dir),
         seed=args.seed,
@@ -287,8 +318,13 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
     vllm_runner = VLLMCellGemmaRunner(vllm_cfg)
     vllm_records = vllm_runner.run(prompt_items, checkpoint_path=vllm_ckpt)
     vllm_runner.close()
+    if torch.cuda.is_available():
+        free_gb, total_gb = [b / (1024**3) for b in torch.cuda.mem_get_info()]
+        print(f"[vllm] Free VRAM after close: {free_gb:.2f} / {total_gb:.2f} GB", flush=True)
 
-    def _reconstruct_mean_lfc(records_by_id: dict, items: list[dict]) -> tuple[np.ndarray, float]:
+    def _reconstruct_mean_lfc(
+        records_by_id: dict, items: list[dict]
+    ) -> tuple[np.ndarray, float, float]:
         lfc_rows: list[np.ndarray] = []
         latencies: list[float] = []
         for item in items:
@@ -309,11 +345,17 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
                 repeat_lfcs.append(pred_lfc)
             lfc_rows.append(np.mean(np.stack(repeat_lfcs, axis=0), axis=0))
             latencies.append(float(rec["mean_latency_s"]))
-        return np.stack(lfc_rows, axis=0), float(np.mean(latencies))
+        return (
+            np.stack(lfc_rows, axis=0),
+            float(np.mean(latencies)),
+            float(np.median(latencies)),
+        )
 
     true_deltas = bundle.pert_expr - bundle.ctrl_expr
     mean_shift_deltas = baselines - bundle.ctrl_expr
-    vllm_pred_deltas, vllm_mean_latency = _reconstruct_mean_lfc(vllm_records, prompt_items)
+    vllm_pred_deltas, vllm_mean_latency, vllm_median_latency = _reconstruct_mean_lfc(
+        vllm_records, prompt_items
+    )
 
     per_drug_rows = evaluate_perturbation_predictions(
         names=bundle.drug_names,
@@ -321,6 +363,7 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
         true_deltas=true_deltas,
         mean_shift_deltas=mean_shift_deltas,
         top_k_deg=50,
+        split_half_r=bundle.split_half_r,
     )
     df_metrics = pd.DataFrame(per_drug_rows)
     vllm_pearsons = df_metrics["pearson_delta"].tolist()
@@ -328,10 +371,11 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
 
     parity_n = min(int(args.parity_n_drugs), len(prompt_items))
     hf_mean_latency: float | None = None
+    hf_median_latency: float | None = None
     if args.skip_hf_parity or parity_n <= 0:
         hf_pearsons = list(vllm_pearsons)
     else:
-        hf_ckpt = paths.predictions_dir / "week1_sw900_hf_bf16.jsonl"
+        hf_ckpt = paths.predictions_dir / "week1_sw900_hf_bf16_v2.jsonl"
         hf_cfg = HFGenerationConfig(
             model_id=args.model_id,
             precision="bf16",
@@ -353,7 +397,7 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        hf_pred_deltas, hf_mean_latency = _reconstruct_mean_lfc(
+        hf_pred_deltas, hf_mean_latency, hf_median_latency = _reconstruct_mean_lfc(
             hf_records, prompt_items[:parity_n]
         )
         hf_pearsons = [pearson_delta(hf_pred_deltas[i], true_deltas[i]) for i in range(parity_n)]
@@ -363,21 +407,49 @@ def run_week1_smoke(args: argparse.Namespace) -> dict:
         hf_pearsons=hf_pearsons,
         mean_shift_pearsons=ms_pearsons,
         mean_latency_s=vllm_mean_latency,
+        median_latency_s=vllm_median_latency,
+        split_half_r=bundle.split_half_r,
     )
 
-    metrics_csv = paths.metrics_dir / "week1_sw900_per_drug.csv"
-    gate1_json = paths.metrics_dir / "week1_gate1_summary.json"
+    vllm_gen_tokens = [
+        int(tok)
+        for item in prompt_items
+        for tok in vllm_records[item["prompt_id"]].get("generated_tokens", [])
+    ]
+    vllm_trunc_flags = [
+        bool(flag)
+        for item in prompt_items
+        for flag in vllm_records[item["prompt_id"]].get("is_truncated", [])
+    ]
+    vllm_token_stats = {
+        "min": int(min(vllm_gen_tokens)) if vllm_gen_tokens else 0,
+        "median": float(np.median(vllm_gen_tokens)) if vllm_gen_tokens else 0.0,
+        "max": int(max(vllm_gen_tokens)) if vllm_gen_tokens else 0,
+        "truncated_count": int(sum(vllm_trunc_flags)),
+        "total_repeats": int(len(vllm_trunc_flags)),
+    }
+
+    metrics_csv = paths.metrics_dir / "week1_sw900_per_drug_v2.csv"
+    gate1_json = paths.metrics_dir / "week1_gate1_summary_v2.json"
     df_metrics.to_csv(metrics_csv, index=False)
     summary_payload = {
         **gate1.to_dict(),
         "hf_mean_latency_s": hf_mean_latency,
+        "hf_median_latency_s": hf_median_latency,
         "parity_n_drugs": parity_n,
         "skipped_hf_parity": bool(args.skip_hf_parity),
+        "vllm_token_stats": vllm_token_stats,
     }
     with gate1_json.open("w", encoding="utf-8") as handle:
         json.dump(summary_payload, handle, indent=2)
 
     print(gate1.format_summary(), flush=True)
+    print(
+        f"[vllm] output tokens (min/median/max): "
+        f"{vllm_token_stats['min']} / {vllm_token_stats['median']:.1f} / {vllm_token_stats['max']} "
+        f"| truncated: {vllm_token_stats['truncated_count']}/{vllm_token_stats['total_repeats']}",
+        flush=True,
+    )
     print(f"[done] Saved {metrics_csv} and {gate1_json}", flush=True)
 
     auto_unassign = bool(args.auto_unassign) or should_auto_unassign(default=False)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,9 +18,10 @@ DEFAULT_MODEL_ID = "google/cellgemma-e4b"
 
 @dataclass(frozen=True)
 class VLLMGenerationConfig:
-    """vLLM sampling and engine configuration matching CellGemma's strict contract."""
+    """vLLM sampling and engine configuration matching CellGemma's strict contract (L4-safe)."""
 
     model_id: str = DEFAULT_MODEL_ID
+    model_path: str | None = None
     dtype: str = "bfloat16"
     temperature: float = 0.7
     top_p: float = 1.0
@@ -26,10 +29,63 @@ class VLLMGenerationConfig:
     num_repeats: int = 5
     enable_prefix_caching: bool = True
     gpu_memory_utilization: float = 0.90
-    max_model_len: int = 16384
-    chunk_size: int = 10
+    max_model_len: int = 14336
+    max_num_batched_tokens: int | None = 4096
+    max_num_seqs: int | None = 16
+    enforce_eager: bool = False
+    disable_cutedsl_warmup: bool = True
+    disable_v1_multiprocessing: bool = True
+    chunk_size: int = 5
     download_dir: str | None = "/content/hf_cache"
     seed: int = 42
+
+
+def _build_kernel_config(disable_cutedsl_warmup: bool) -> Any | None:
+    """Construct `KernelConfig(enable_cutedsl_warmup=False)` when supported by installed vLLM.
+
+    Workaround for vLLM 0.34.0 where `enable_cutedsl_warmup=True` imports `cutlass`
+    on Colab even for `Gemma4ForCausalLM`, raising `ModuleNotFoundError`.
+    """
+    if not disable_cutedsl_warmup:
+        return None
+    kernel_cls = None
+    for mod_name in ("vllm.config", "vllm.config.kernel"):
+        try:
+            mod = importlib.import_module(mod_name)
+            kernel_cls = getattr(mod, "KernelConfig", None)
+            if kernel_cls is not None:
+                break
+        except ImportError:
+            continue
+    if kernel_cls is None:
+        return None
+    try:
+        return kernel_cls(enable_cutedsl_warmup=False)
+    except TypeError:
+        return None
+
+
+def build_vllm_llm_kwargs(cfg: VLLMGenerationConfig) -> dict[str, Any]:
+    """Assemble L4-safe kwargs for `vllm.LLM(...)`."""
+    kwargs: dict[str, Any] = {
+        "model": cfg.model_path or cfg.model_id,
+        "dtype": cfg.dtype,
+        "enable_prefix_caching": cfg.enable_prefix_caching,
+        "gpu_memory_utilization": cfg.gpu_memory_utilization,
+        "max_model_len": cfg.max_model_len,
+        "enforce_eager": cfg.enforce_eager,
+        "download_dir": cfg.download_dir,
+        "seed": cfg.seed,
+    }
+    if cfg.max_num_batched_tokens is not None:
+        kwargs["max_num_batched_tokens"] = int(cfg.max_num_batched_tokens)
+    if cfg.max_num_seqs is not None:
+        kwargs["max_num_seqs"] = int(cfg.max_num_seqs)
+
+    kernel_cfg = _build_kernel_config(cfg.disable_cutedsl_warmup)
+    if kernel_cfg is not None:
+        kwargs["kernel_config"] = kernel_cfg
+    return kwargs
 
 
 def build_vllm_sampling_params(tokenizer: Any, cfg: VLLMGenerationConfig) -> Any:
@@ -56,18 +112,13 @@ class VLLMCellGemmaRunner:
     """Prefix-cached vLLM runner that checkpoints every completed `prompt_id` to Drive JSONL."""
 
     def __init__(self, cfg: VLLMGenerationConfig) -> None:
+        if cfg.disable_v1_multiprocessing:
+            os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
         from vllm import LLM  # type: ignore[import-not-found]
 
         self.cfg = cfg
-        self.llm = LLM(
-            model=cfg.model_id,
-            dtype=cfg.dtype,
-            enable_prefix_caching=cfg.enable_prefix_caching,
-            gpu_memory_utilization=cfg.gpu_memory_utilization,
-            max_model_len=cfg.max_model_len,
-            download_dir=cfg.download_dir,
-            seed=cfg.seed,
-        )
+        self.llm = LLM(**build_vllm_llm_kwargs(cfg))
         self.tokenizer = self.llm.get_tokenizer()
         self.sampling_params = build_vllm_sampling_params(self.tokenizer, cfg)
 
@@ -147,12 +198,25 @@ class VLLMCellGemmaRunner:
         return store.load_by_prompt_id()
 
     def close(self) -> None:
-        """Release vLLM GPU memory cleanly (e.g. before running HF parity on the same L4)."""
+        """Release vLLM GPU memory and distributed state cleanly before HF parity on L4."""
         import gc
 
         import torch
 
-        del self.llm
+        if hasattr(self, "llm"):
+            del self.llm
+
+        try:
+            from vllm.distributed.parallel_state import (  # type: ignore[import-not-found]
+                destroy_distributed_environment,
+                destroy_model_parallel,
+            )
+
+            destroy_model_parallel()
+            destroy_distributed_environment()
+        except Exception:
+            pass
+
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

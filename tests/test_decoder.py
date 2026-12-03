@@ -5,6 +5,8 @@ import torch
 
 from cellgemma_lusc.decoder.expression_decoder import (
     EXPECTED_SAFETENSORS_KEYS,
+    TASK_ONE_HOT,
+    VERIFIED_PRETRAINED_TASK_MODES,
     ExpressionDecoder,
     asymmetric_mse_loss,
     count_parameters,
@@ -22,6 +24,11 @@ def test_expression_decoder_exact_param_count_and_safetensors_keys():
     assert counts["batchnorm"] == 26
     assert counts["total_trainable"] == 2619
     assert set(dec.state_dict().keys()) == EXPECTED_SAFETENSORS_KEYS
+    assert VERIFIED_PRETRAINED_TASK_MODES == {"mean_global"}
+    assert TASK_ONE_HOT["mean_global"] == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    # Active trained slots observed in tahoe/k562/l1000 bn0.running_mean[4:12] are indices 0, 1, 2, 7
+    for mode, oh in TASK_ONE_HOT.items():
+        assert sum(oh) == 1.0 and oh[4] == 0.0 and oh[5] == 0.0 and oh[6] == 0.0, mode
 
 
 def test_expression_decoder_non_negativity_soft_clamp():

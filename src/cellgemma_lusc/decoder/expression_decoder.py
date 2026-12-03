@@ -40,11 +40,20 @@ EXPECTED_SAFETENSORS_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# 8-dim task one-hot slots; `mean_global` ([0]*7 + [1]) is verified directly from engine.py & README.md
+# 8-dim task one-hot slots verified against pretrained `bn0.running_mean[4:12]` across
+# `tahoe`, `k562`, `l1000`, and `tisch`:
+# - Index 7 (`[0]*7 + [1]`) is officially verified as `mean_global` (README.md, engine.py, gemma.ai).
+# - Indices 0, 1, 2 (plus index 3 in `tisch`) are the other trained slots (~0.25 each), while
+#   indices 4, 5, 6 have running_mean=0.0, running_var=0.0 across all audited pretrained decoders.
+# - DeepMind has not published the exact mapping of indices 0..2 for pretrained decoders; therefore
+#   only `mean_global` is verified for pretrained reconstruction, while indices 0..2 are reserved
+#   for custom-trained LUSC decoders (`train_expression_decoder`).
+VERIFIED_PRETRAINED_TASK_MODES: frozenset[str] = frozenset({"mean_global"})
+
 TASK_ONE_HOT: dict[str, list[float]] = {
-    "unconditioned": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    "mean_cell_line": [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-    "mean_perturbation": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    "unconditioned": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "mean_cell_line": [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "mean_perturbation": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     "mean_global": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
 }
 

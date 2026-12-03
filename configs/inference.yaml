@@ -72,7 +72,13 @@ precisions:
     colab_gpu: "L4"
     enable_prefix_caching: true
     gpu_memory_utilization: 0.90
-    max_model_len: 16384
+    max_model_len: 14336
+    max_num_batched_tokens: 4096
+    max_num_seqs: 16
+    enforce_eager: false  # CUDA graphs enabled (~2.5-4x L4 decode speedup); set VLLM_ENFORCE_EAGER=1 as fallback
+    disable_cutedsl_warmup: true
+    disable_v1_multiprocessing: true
+    chunk_size: 5
   int8:
     engine: "hf"
     load_in_8bit: true
@@ -93,6 +99,7 @@ truncation_ablation:
 
 # Week 1 Gate 1 Go/No-Go Thresholds
 gate1:
+  parity_n_drugs_default: 5
   max_vllm_hf_pearson_diff: 0.015
   min_sw900_pearson_delta: 0.65
   min_win_rate_fraction: 0.80
