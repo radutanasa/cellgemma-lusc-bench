@@ -1,0 +1,56 @@
+# Strictly Leakage-Free Nested Cross-Validation Configuration for Assay-Adapted LUSC ExpressionDecoders
+
+decoder_architecture:
+  input_dim: 12
+  hidden_dims: [32, 32, 32]
+  max_exp_arg: 88.0
+  eps: 1.0e-6
+  # Verified against google/cellgemma-e4b/decoders/tahoe/model.safetensors:
+  # 2,593 Linear + 26 BatchNorm1d(13) affine = 2,619 trainable parameters (18 safetensors keys)
+  expected_linear_params: 2593
+  expected_total_trainable_params: 2619
+
+training:
+  optimizer: "adam"
+  lr: 1.0e-3
+  batch_size: 4096
+  max_epochs: 5
+  early_stopping_patience: 2
+  seed: 42
+  alpha_grid: [1, 5, 10, 25, 50]
+  target_sources:
+    - "ground_truth_ranked"
+    - "cellgemma_generated"
+
+preprocessing_harmonization_ablation:
+  - id: "naive"
+    description: "Raw log1p(TPM/CPM) fed directly into pretrained tahoe/k562 decoder"
+  - id: "library_depth_scaled"
+    description: "Protein-coding counts rescaled to Tahoe (S=1543) or Replogle (S=12142) + log1p into pretrained decoder"
+  - id: "quantile_aligned_calibrated"
+    description: "Rank-preserving bulk Source sentence paired with newly trained LUSC Bulk ExpressionDecoder"
+
+cross_validation:
+  tier2_bulk:
+    schemes:
+      - name: "LOSO"
+        description: "Leave-One-Study-Out across core GEO LUSC studies; inner LOSO selects alpha"
+        group_key: "study_accession"
+        also_exclude_same_cell_line: true
+      - name: "LOCO"
+        description: "Leave-One-Cell-Line-Out across 7 unseen LUSC cell lines; inner LOCO selects alpha"
+        group_key: "cell_line"
+        also_exclude_same_study: true
+    strict_zero_leakage: true
+    fit_mean_shift_inside_fold_only: true
+
+  tier3_clinical_scrna:
+    schemes:
+      - name: "LOPO"
+        description: "Leave-One-Patient-Out within GSE207422 LUSC compartments"
+        cohort: "GSE207422"
+        group_key: "patient_id"
+      - name: "cross_cohort_immune"
+        description: "Train on GSE207422 LUSC immune cells -> zero-shot test on GSE243013 LUSC immune cells, and vice versa"
+        cohorts: ["GSE207422", "GSE243013"]
+    compare_against_pretrained: "tisch"

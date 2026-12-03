@@ -1,0 +1,515 @@
+# Verified LUSC Perturbation Benchmark Catalog (Tiers 1-3 + Audit Arms + Explicit Exclusions)
+# Grounded in docs/execution-plan.md (verified Dec 2, 2026)
+
+schema_version: "1.0"
+gene_space:
+  source: "google/cellgemma-e4b/kg_sentences.json"
+  n_protein_coding_genes: 19881
+  symbol_case: "UPPER"
+
+tier1:
+  id: "tahoe_sw900"
+  role: "in_domain_positive_control"
+  hf_dataset: "tahoebio/Tahoe-100M"
+  hf_config: "expression_data"
+  cell_line: "SW 900"
+  cell_line_id: "CVCL_1731"
+  histology: "LUSC"
+  driver_notes: "Atypical KRAS G12V LUSC; sole canonical LUSC line profiled in Tahoe-100M"
+  overlap_status: "seen_in_training"
+  control_drug: "DMSO_TF"
+  plate_matched_controls: true
+  strip_row0_cls_marker: true
+  pseudobulk_k: 20
+  library_scale: 1543.0
+  transform: "log1p"
+  week1_smoke_top_n_drugs: 20
+  full_tier1_top_n_drugs: 100
+  pretrained_decoder: "tahoe"
+  notes: "Calu-1 appears in Tahoe metadata table only (0 cells in expression_data). NCI-H596 is adenosquamous."
+
+tier2:
+  description: "Unseen LUSC cell-line perturbation benchmark across 7 unseen bona fide LUSC lines"
+  # 19 core in-vitro contrasts across the 12 core GEO studies + 3 xenograft contrasts (GSE292426)
+  # + 2 Oct-Nov 2026 Calu-1 chemical contrasts (GSE352065, GSE354488)
+  studies:
+    - accession: "GSE192870"
+      release_date: "2023-12"
+      post_jan2025_cutoff: false
+      stratum: "core_in_vitro"
+      modality: "chemical"
+      cell_lines: ["NCI-H520"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE192nnn/GSE192870/suppl/GSE192870_Gene_expression.txt.gz"
+      format: "tsv.gz"
+      count_type: "raw_counts_tpm_fpkm"
+      overlap_status: "unseen_cell_line"
+      contrasts:
+        - id: "GSE192870_H520_palbociclib"
+          cell_line: "NCI-H520"
+          perturbation_type: "drug"
+          perturbation: "Palbociclib"
+          concentration_um: 1.0
+          duration_h: 72
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: true
+        - id: "GSE192870_H520_blu9931"
+          cell_line: "NCI-H520"
+          perturbation_type: "drug"
+          perturbation: "BLU9931"
+          concentration_um: 1.0
+          duration_h: 72
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+        - id: "GSE192870_H520_blu9931_palbociclib"
+          cell_line: "NCI-H520"
+          perturbation_type: "drug_combo"
+          perturbation: ["BLU9931", "Palbociclib"]
+          concentration_um: [1.0, 1.0]
+          duration_h: 72
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+
+    - accession: "GSE227899"
+      release_date: "2023-08"
+      post_jan2025_cutoff: false
+      stratum: "core_in_vitro"
+      modality: "chemical"
+      cell_lines: ["NCI-H520"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE227nnn/GSE227899/suppl/GSE227899_read_counts.txt.gz"
+      format: "txt.gz"
+      count_type: "raw_counts"
+      overlap_status: "unseen_cell_line_and_drug"
+      contrasts:
+        - id: "GSE227899_H520_carfilzomib"
+          cell_line: "NCI-H520"
+          perturbation_type: "drug"
+          perturbation: "Carfilzomib"
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+        - id: "GSE227899_H520_actinomycin_d"
+          cell_line: "NCI-H520"
+          perturbation_type: "drug"
+          perturbation: "Actinomycin D"
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+
+    - accession: "GSE289045"
+      release_date: "2026-03"
+      post_jan2025_cutoff: true
+      stratum: "core_in_vitro"
+      modality: "chemical"
+      cell_lines: ["NCI-H520"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE289nnn/GSE289045/suppl/GSE289045_RAW.tar"
+      format: "tar_rsem"
+      count_type: "rsem_expected_counts_tpm"
+      overlap_status: "unseen_cell_line_and_drug"
+      contrasts:
+        - id: "GSE289045_H520_cisplatin"
+          cell_line: "NCI-H520"
+          perturbation_type: "drug"
+          perturbation: "Cisplatin"
+          concentration_um: 2.0
+          duration_h: 48
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+
+    - accession: "GSE302469"
+      release_date: "2026-02"
+      post_jan2025_cutoff: true
+      stratum: "core_in_vitro"
+      modality: "chemical"
+      cell_lines: ["NCI-H1703"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE302nnn/GSE302469/suppl/GSE302469_H1703_SAHA_expression.txt.gz"
+      format: "tsv.gz"
+      count_type: "raw_counts_fpkm"
+      overlap_status: "unseen_cell_line_and_drug"
+      contrasts:
+        - id: "GSE302469_H1703_vorinostat"
+          cell_line: "NCI-H1703"
+          perturbation_type: "drug"
+          perturbation: "Vorinostat"
+          aliases: ["SAHA"]
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+
+    - accession: "GSE279133"
+      release_date: "2025-04"
+      post_jan2025_cutoff: true
+      stratum: "core_in_vitro"
+      modality: "chemical"
+      cell_lines: ["NCI-H1703"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE279nnn/GSE279133/suppl/GSE279133_raw_count_RNAseq_invitro_1d_tx.xls.gz"
+      format: "xls_tsv.gz"
+      count_type: "raw_counts"
+      overlap_status: "unseen_cell_line_and_drug"
+      contrasts:
+        - id: "GSE279133_H1703_myci975"
+          cell_line: "NCI-H1703"
+          perturbation_type: "drug"
+          perturbation: "MYCi975"
+          duration_h: 24
+          n_ctrl: 4
+          n_pert: 4
+          drug_seen_in_tahoe: false
+        - id: "GSE279133_H1703_tmp195"
+          cell_line: "NCI-H1703"
+          perturbation_type: "drug"
+          perturbation: "TMP195"
+          duration_h: 24
+          n_ctrl: 4
+          n_pert: 4
+          drug_seen_in_tahoe: false
+        - id: "GSE279133_H1703_myci975_tmp195"
+          cell_line: "NCI-H1703"
+          perturbation_type: "drug_combo"
+          perturbation: ["MYCi975", "TMP195"]
+          duration_h: 24
+          n_ctrl: 4
+          n_pert: 4
+          drug_seen_in_tahoe: false
+
+    - accession: "GSE247512"
+      release_date: "2024-11"
+      post_jan2025_cutoff: false
+      stratum: "core_in_vitro"
+      modality: "chemical"
+      cell_lines: ["Calu-1"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE247nnn/GSE247512/suppl/GSE247512_gene_count.csv.gz"
+      format: "csv.gz"
+      count_type: "raw_counts"
+      overlap_status: "unseen_cell_line"
+      notes: "Calu-1 verified 0 cells in Tahoe-100M expression_data; Trametinib seen in Tahoe."
+      contrasts:
+        - id: "GSE247512_Calu1_trametinib_d2"
+          cell_line: "Calu-1"
+          perturbation_type: "drug"
+          perturbation: "Trametinib"
+          concentration_um: 0.01
+          duration_h: 48
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: true
+
+    - accession: "GSE354489"
+      release_date: "2026-11"
+      post_jan2025_cutoff: true
+      stratum: "core_in_vitro"
+      modality: "genetic_kd"
+      cell_lines: ["SK-MES-1"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE354nnn/GSE354489/suppl/GSE354489_SKMES1-expression-matrix.tsv.gz"
+      format: "tsv.gz"
+      count_type: "raw_counts_cpm"
+      overlap_status: "unseen_cell_line"
+      contrasts:
+        - id: "GSE354489_SKMES1_NFE2L2_sirna"
+          cell_line: "SK-MES-1"
+          perturbation_type: "gene_knockdown"
+          perturbation: "NFE2L2"
+          n_ctrl: 3
+          n_pert: 3
+          kg_symbol_verified: true
+
+    - accession: "GSE237935"
+      release_date: "2024-06"
+      post_jan2025_cutoff: false
+      stratum: "core_in_vitro"
+      modality: "genetic_kd"
+      cell_lines: ["NCI-H520"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE237nnn/GSE237935/suppl/GSE237935_pool.rsem.tpm.tsv.gz"
+      format: "tsv.gz"
+      count_type: "rsem_tpm"
+      overlap_status: "unseen_cell_line"
+      contrasts:
+        - id: "GSE237935_H520_GOLIM4_sirna"
+          cell_line: "NCI-H520"
+          perturbation_type: "gene_knockdown"
+          perturbation: "GOLIM4"
+          n_ctrl: 3
+          n_pert: 3
+          kg_symbol_verified: true
+
+    - accession: "GSE307172"
+      release_date: "2025-10"
+      post_jan2025_cutoff: true
+      stratum: "core_in_vitro"
+      modality: "genetic_kd"
+      cell_lines: ["NCI-H1703"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE307nnn/GSE307172/suppl/GSE307172_counts_anno.csv.gz"
+      format: "csv.gz"
+      count_type: "raw_counts"
+      overlap_status: "unseen_cell_line"
+      contrasts:
+        - id: "GSE307172_H1703_PPM1G_shrna"
+          cell_line: "NCI-H1703"
+          perturbation_type: "gene_knockdown"
+          perturbation: "PPM1G"
+          n_ctrl: 3
+          n_pert: 3
+          kg_symbol_verified: true
+
+    - accession: "GSE221430"
+      release_date: "2022-12"
+      post_jan2025_cutoff: false
+      stratum: "core_in_vitro"
+      modality: "genetic_ko"
+      cell_lines: ["HCC-15"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE221nnn/GSE221430/suppl/GSE221430_BIRC6_RNAseq.rsem_transcripts_tpm.txt.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE221nnn/GSE221430/suppl/GSE221430_BIRC6_RNAseq_rep_collapsed_logCPM.txt.gz"
+      format: "txt.gz"
+      count_type: "rsem_tpm_logcpm"
+      overlap_status: "unseen_in_crispr_training"
+      notes: "HCC15 is present in L1000 chemical screen; disclosed explicitly."
+      contrasts:
+        - id: "GSE221430_HCC15_BIRC6_crispr_ko"
+          cell_line: "HCC-15"
+          perturbation_type: "gene_knockdown"
+          perturbation: "BIRC6"
+          n_ctrl: 2
+          n_pert: 4
+          kg_symbol_verified: true
+
+    - accession: "GSE283955"
+      release_date: "2025-03"
+      post_jan2025_cutoff: true
+      stratum: "core_in_vitro"
+      modality: "genetic_oe"
+      cell_lines: ["NCI-H1703", "NCI-H2170"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE283nnn/GSE283955/suppl/GSE283955_RAW.tar"
+      format: "tar_salmon"
+      count_type: "salmon_tpm_numreads"
+      overlap_status: "unseen_cell_line"
+      contrasts:
+        - id: "GSE283955_H1703_CREB3L1_oe"
+          cell_line: "NCI-H1703"
+          perturbation_type: "gene_activation"
+          perturbation: "CREB3L1"
+          n_ctrl: 2
+          n_pert: 4
+          kg_symbol_verified: true
+        - id: "GSE283955_H2170_CREB3L1_oe"
+          cell_line: "NCI-H2170"
+          perturbation_type: "gene_activation"
+          perturbation: "CREB3L1"
+          n_ctrl: 2
+          n_pert: 4
+          kg_symbol_verified: true
+
+    - accession: "GSE180712"
+      release_date: "2021-07"
+      post_jan2025_cutoff: false
+      stratum: "core_in_vitro"
+      modality: "genetic_oe"
+      cell_lines: ["LK-2"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE180nnn/GSE180712/suppl/GSE180712_ReadCount_gene_LK2.txt.gz"
+      format: "txt.gz"
+      count_type: "raw_counts"
+      overlap_status: "unseen_cell_line"
+      contrasts:
+        - id: "GSE180712_LK2_SERPINB5_oe"
+          cell_line: "LK-2"
+          perturbation_type: "gene_activation"
+          perturbation: "SERPINB5"
+          n_ctrl: 3
+          n_pert: 3
+          kg_symbol_verified: true
+
+    - accession: "GSE150300"
+      release_date: "2020-05"
+      post_jan2025_cutoff: false
+      stratum: "core_in_vitro_exploratory_n1"
+      modality: "cytokine"
+      cell_lines: ["NCI-H1703"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE150nnn/GSE150300/suppl/GSE150300_Raw_data_and_Normalized_counts.xlsx"
+      format: "xlsx"
+      count_type: "raw_and_normalized_counts"
+      overlap_status: "unseen_epithelial_cytokine_transfer"
+      notes: "Exploratory n=1 epithelial IFNG stimulation (CellGemma cytokine training is PBMC-only)."
+      contrasts:
+        - id: "GSE150300_H1703_IFNG"
+          cell_line: "NCI-H1703"
+          perturbation_type: "cytokine"
+          perturbation: "IFNG"
+          n_ctrl: 1
+          n_pert: 1
+          kg_symbol_verified: true
+
+    - accession: "GSE292426"
+      release_date: "2025-12"
+      post_jan2025_cutoff: true
+      stratum: "in_vivo_xenograft"
+      modality: "chemical"
+      cell_lines: ["NCI-H1703", "NCI-H2170"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292426/suppl/GSE292426_Normcounts_H1703_Veh_vs_TAK228.txt.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292426/suppl/GSE292426_Normcounts_H1703_Veh_vs_TAK228EIPA.txt.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292426/suppl/GSE292426_Normcounts_H2170_Veh_vs_TAK228.txt.gz"
+      format: "txt.gz"
+      count_type: "normalized_counts"
+      overlap_status: "unseen_cell_line"
+      notes: "Flagged as in vivo xenograft sub-stratum; Sapanisertib (TAK-228) seen in Tahoe."
+      contrasts:
+        - id: "GSE292426_H1703_sapanisertib"
+          cell_line: "NCI-H1703"
+          perturbation_type: "drug"
+          perturbation: "Sapanisertib"
+          aliases: ["TAK-228"]
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: true
+        - id: "GSE292426_H1703_sapanisertib_eipa"
+          cell_line: "NCI-H1703"
+          perturbation_type: "drug_combo"
+          perturbation: ["Sapanisertib", "EIPA"]
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+        - id: "GSE292426_H2170_sapanisertib"
+          cell_line: "NCI-H2170"
+          perturbation_type: "drug"
+          perturbation: "Sapanisertib"
+          aliases: ["TAK-228"]
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: true
+
+    - accession: "GSE352065"
+      release_date: "2026-10"
+      post_jan2025_cutoff: true
+      stratum: "calu1_2026_extension"
+      modality: "chemical"
+      cell_lines: ["Calu-1"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE352nnn/GSE352065/suppl/GSE352065_Calu1_15samples_gene_counts.tsv.gz"
+      format: "tsv.gz"
+      count_type: "raw_counts"
+      overlap_status: "unseen_cell_line_and_drug"
+      contrasts:
+        - id: "GSE352065_Calu1_rmc6291"
+          cell_line: "Calu-1"
+          perturbation_type: "drug"
+          perturbation: "RMC-6291"
+          concentration_um: 0.1
+          duration_h: 24
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+
+    - accession: "GSE354488"
+      release_date: "2026-11"
+      post_jan2025_cutoff: true
+      stratum: "calu1_2026_extension"
+      modality: "chemical"
+      cell_lines: ["Calu-1"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE354nnn/GSE354488/suppl/GSE354488_DESeq2_all_normalized_counts.tsv.gz"
+      format: "tsv.gz"
+      count_type: "deseq2_normalized_counts"
+      overlap_status: "unseen_cell_line_and_drug"
+      contrasts:
+        - id: "GSE354488_Calu1_cddo"
+          cell_line: "Calu-1"
+          perturbation_type: "drug"
+          perturbation: "CDDO"
+          n_ctrl: 3
+          n_pert: 3
+          drug_seen_in_tahoe: false
+
+  audit_arms:
+    - accession: "GSE162676"
+      role: "cross_line_prmt1i_audit"
+      perturbation: "GSK3368712"
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE162nnn/GSE162676/suppl/GSE162676_DESeq2_output.concat.allsamples.txt.gz"
+      unseen_lusc_lines: ["NCI-H520", "SK-MES-1", "EBC-1", "LK-2"]
+      seen_control_line: "SW 900"
+      excluded_lines: ["NCI-H226"]
+      notes: "DESeq2 LFCs paired with DepMap CCLE baselines; excludes NCI-H226 (mesothelioma)."
+    - accession: "GSE92742"
+      role: "l1000_bulk_decoder_audit"
+      cell_line: "HCC15"
+      n_trt_cp: 362
+      n_unique_compounds: 356
+      n_dmso_controls: 17
+      overlap_status: "potentially_seen_in_l1000_training"
+      notes: "Quarantined audit arm comparing pretrained l1000 decoder vs calibrated LUSC bulk decoder. Never mixed into unseen scores."
+
+tier3:
+  description: "Clinical LUSC neoadjuvant immunotherapy scRNA-seq cohorts + empirical leakage-inflation control"
+  cohorts:
+    - accession: "GSE207422"
+      role: "tier3a_unseen_clinical_whole_tme"
+      citation: "Hu et al., Cell Research 2023"
+      overlap_status: "confirmed_unseen"
+      n_lusc_scrna_samples: 7
+      pre_treatment_samples: ["P01"]
+      post_treatment_samples: ["P03", "P07", "P09", "P10", "P13", "P14"]
+      regimen_prompt: "Neoadjuvant anti-PD-1 (toripalimab/sintilimab) + carboplatin + gemcitabine"
+      compartments: ["malignant", "t_nk", "myeloid", "b_cell"]
+      pseudobulk_k: 20
+      library_scale: 10000.0
+      pretrained_decoder: "tisch"
+      has_bulk_pre_tx: true
+      n_lusc_bulk_samples: 12
+
+    - accession: "GSE243013"
+      role: "tier3b_unseen_clinical_immune_tme"
+      citation: "Cell 2025"
+      overlap_status: "confirmed_unseen"
+      n_lusc_patients: 180
+      n_lusc_cd45_cells: 918064
+      immune_only: true
+      regimen_prompt: "Neoadjuvant anti-PD-1 + platinum doublet chemotherapy"
+      paired_untreated_baselines: ["GSE148071", "GSE207422_P01"]
+      colab_preprocessing_note: "Filter 7.12 GB MTX once on Colab High-RAM CPU into compact LUSC-only .h5ad on Google Drive."
+      pseudobulk_k: 20
+      library_scale: 10000.0
+      pretrained_decoder: "tisch"
+
+    - accession: "GSE148071"
+      role: "tier3b_untreated_lusc_immune_baseline"
+      overlap_status: "unperturbed_baseline_only"
+      n_lusc_tumors_approx: 20
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE148nnn/GSE148071/suppl/GSE148071_RAW.tar"
+
+    - accession: "GSE176021"
+      role: "tier3c_leakage_inflation_control"
+      citation: "Caushi et al., Nature 2021"
+      overlap_status: "confirmed_in_training_set"
+      tisch_training_id: "NSCLC_GSE176021_aPD1"
+      n_lusc_patients: 4
+      n_nsclc_patients: 16
+      regimen_prompt: "Neoadjuvant nivolumab (anti-PD-1)"
+      notes: "Used EXCLUSIVELY to measure empirical Delta_leak inflation vs unseen GSE207422 and GSE243013."
+
+exclusions:
+  - identifier: "NCI-H226"
+    cellosaurus_id: "CVCL_1544"
+    reason: "Pleural epithelioid mesothelioma per Cellosaurus/DepMap, not LUSC (also excluded from GSE162676)."
+  - identifier: "GSE240468"
+    target: "NFYC-AS1"
+    cell_line: "NCI-H520"
+    reason: "Antisense lncRNA absent from CellGemma's 19,881 protein-coding gene vocabulary and kg_sentences.json."
+  - identifier: "GSE239585"
+    target: "JQ1"
+    reason: "Internal GEO metadata contradiction (Study Design states Calu-3 while GSM titles state Calu-1)."

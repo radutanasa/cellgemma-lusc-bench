@@ -1,0 +1,158 @@
+"""Fast prefix-cached `vLLM` runner for `google/cellgemma-e4b` with JSONL checkpoints."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+from cellgemma_lusc.checkpoint import JsonlCheckpointStore
+from cellgemma_lusc.inference.parser import detect_truncation
+from cellgemma_lusc.prompts.builder import wrap_gemma4_turn
+
+DEFAULT_MODEL_ID = "google/cellgemma-e4b"
+
+
+@dataclass(frozen=True)
+class VLLMGenerationConfig:
+    """vLLM sampling and engine configuration matching CellGemma's strict contract."""
+
+    model_id: str = DEFAULT_MODEL_ID
+    dtype: str = "bfloat16"
+    temperature: float = 0.7
+    top_p: float = 1.0
+    max_new_tokens: int = 8192
+    num_repeats: int = 5
+    enable_prefix_caching: bool = True
+    gpu_memory_utilization: float = 0.90
+    max_model_len: int = 16384
+    chunk_size: int = 10
+    download_dir: str | None = "/content/hf_cache"
+    seed: int = 42
+
+
+def build_vllm_sampling_params(tokenizer: Any, cfg: VLLMGenerationConfig) -> Any:
+    """Create `vllm.SamplingParams` strictly overriding `generation_config.json`."""
+    from vllm import SamplingParams  # type: ignore[import-not-found]
+
+    eot_id = tokenizer.convert_tokens_to_ids("<turn|>")
+    stop_token_ids = [int(tokenizer.eos_token_id)]
+    if eot_id is not None and int(eot_id) >= 0 and int(eot_id) not in stop_token_ids:
+        stop_token_ids.append(int(eot_id))
+
+    return SamplingParams(
+        n=int(cfg.num_repeats),
+        temperature=float(cfg.temperature),
+        top_p=float(cfg.top_p),
+        top_k=-1,
+        max_tokens=int(cfg.max_new_tokens),
+        stop_token_ids=stop_token_ids,
+        seed=int(cfg.seed),
+    )
+
+
+class VLLMCellGemmaRunner:
+    """Prefix-cached vLLM runner that checkpoints every completed `prompt_id` to Drive JSONL."""
+
+    def __init__(self, cfg: VLLMGenerationConfig) -> None:
+        from vllm import LLM  # type: ignore[import-not-found]
+
+        self.cfg = cfg
+        self.llm = LLM(
+            model=cfg.model_id,
+            dtype=cfg.dtype,
+            enable_prefix_caching=cfg.enable_prefix_caching,
+            gpu_memory_utilization=cfg.gpu_memory_utilization,
+            max_model_len=cfg.max_model_len,
+            download_dir=cfg.download_dir,
+            seed=cfg.seed,
+        )
+        self.tokenizer = self.llm.get_tokenizer()
+        self.sampling_params = build_vllm_sampling_params(self.tokenizer, cfg)
+
+    def _encode_no_double_bos(self, prompt: str) -> list[int]:
+        wrapped = wrap_gemma4_turn(prompt)
+        token_ids: list[int] = self.tokenizer.encode(wrapped, add_special_tokens=False)
+        bos_id = getattr(self.tokenizer, "bos_token_id", None)
+        if bos_id is not None and len(token_ids) >= 2:
+            if int(token_ids[0]) == int(bos_id) and int(token_ids[1]) == int(bos_id):
+                raise AssertionError("Detected double <bos> token in vLLM CellGemma input!")
+        return token_ids
+
+    def run(
+        self,
+        items: Sequence[dict[str, Any]],
+        checkpoint_path: str | Path,
+    ) -> dict[str, dict[str, Any]]:
+        """Run resumable vLLM generation across `items`, saving each prompt atomically to JSONL."""
+        from vllm import TokensPrompt  # type: ignore[import-not-found]
+
+        store = JsonlCheckpointStore(checkpoint_path)
+        completed = store.completed_ids()
+        pending = [item for item in items if str(item["prompt_id"]) not in completed]
+        if not pending:
+            return store.load_by_prompt_id()
+
+        chunk_size = max(1, int(self.cfg.chunk_size))
+        for start in range(0, len(pending), chunk_size):
+            chunk = pending[start : start + chunk_size]
+            token_prompts = [
+                TokensPrompt(prompt_token_ids=self._encode_no_double_bos(str(item["prompt"])))
+                for item in chunk
+            ]
+            t0 = time.perf_counter()
+            outputs = self.llm.generate(token_prompts, self.sampling_params)
+            chunk_elapsed = time.perf_counter() - t0
+            total_gens_in_chunk = max(1, len(chunk) * int(self.cfg.num_repeats))
+            amortized_s = chunk_elapsed / total_gens_in_chunk
+
+            for item, req_out in zip(chunk, outputs):
+                prompt_id = str(item["prompt_id"])
+                metadata = {k: v for k, v in item.items() if k not in ("prompt_id", "prompt")}
+                generations: list[str] = []
+                gen_token_counts: list[int] = []
+                truncated_flags: list[bool] = []
+                finish_reasons: list[str] = []
+
+                for seq in req_out.outputs:
+                    n_toks = len(seq.token_ids)
+                    reason = str(seq.finish_reason or "")
+                    generations.append(seq.text.strip())
+                    gen_token_counts.append(n_toks)
+                    finish_reasons.append(reason)
+                    truncated_flags.append(
+                        detect_truncation(n_toks, self.cfg.max_new_tokens, finish_reason=reason)
+                    )
+
+                store.append(
+                    {
+                        "prompt_id": prompt_id,
+                        "engine": "vllm",
+                        "precision": self.cfg.dtype,
+                        "model_id": self.cfg.model_id,
+                        "temperature": self.cfg.temperature,
+                        "top_p": self.cfg.top_p,
+                        "max_new_tokens": self.cfg.max_new_tokens,
+                        "num_repeats": self.cfg.num_repeats,
+                        "generations": generations,
+                        "generated_tokens": gen_token_counts,
+                        "finish_reasons": finish_reasons,
+                        "is_truncated": truncated_flags,
+                        "mean_latency_s": round(amortized_s, 4),
+                        "metadata": metadata,
+                    }
+                )
+
+        return store.load_by_prompt_id()
+
+    def close(self) -> None:
+        """Release vLLM GPU memory cleanly (e.g. before running HF parity on the same L4)."""
+        import gc
+
+        import torch
+
+        del self.llm
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

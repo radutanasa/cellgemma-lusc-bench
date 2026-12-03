@@ -1,0 +1,67 @@
+# Python bytecode, packaging, virtual environments, and tooling
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.installed.cfg
+pip-wheel-metadata/
+dist/
+build/
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# macOS, editors, and local environment secrets
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter and Colab scratch files (notebooks/*.ipynb remain tracked)
+.ipynb_checkpoints/
+*.nbconvert.ipynb
+
+# Large scientific, bioinformatics, and ML data and artifacts
+# configs/, data/manifests/, results/metrics/, and results/figures/ remain tracked
+data/raw/
+data/processed/
+results/predictions/
+*.h5ad
+*.h5
+*.hdf5
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.parquet
+*.mtx
+*.mtx.gz
+*.fastq
+*.fastq.gz
+*.bam
+*.sam
+*.jsonl.gz
+*.tar.gz
+*.zip
+.cache/
+wandb/

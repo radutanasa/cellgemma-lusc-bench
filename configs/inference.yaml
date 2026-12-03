@@ -1,0 +1,100 @@
+# Strict CellGemma Stage 1 Inference & Sampling Contract (Table M.2 + google/cellgemma-e4b)
+
+model:
+  model_id: "google/cellgemma-e4b"
+  architecture: "Gemma4ForCausalLM"
+  ephemeral_hf_cache_dir: "/content/hf_cache"
+  drive_root_default: "/content/drive/MyDrive/cellgemma-lusc-bench"
+
+turn_wrapper:
+  template: "<bos><|turn>user\n{prompt}<turn|>\n<|turn>model\n"
+  add_special_tokens: false
+  bos_token: "<bos>"
+  eos_tokens:
+    - "<eos>"
+    - "<turn|>"
+
+# Exact Table M.2 prompt preambles (CellGemma technical report p. 26)
+prompts:
+  top_k_default: 1000
+  top_k_ablation_grid: [500, 1000, 2000]
+  preambles:
+    mean_global: >-
+      Examine how the single-cell sample, captured in 'Source:', responds
+      transcriptionally to the perturbation under the stated experimental
+      conditions. You are given the dataset-wide average prediction in 'Mean
+      Global prediction:' and you need to predict the residual from that mean
+      to the true final expression.
+    mean_cell_line: >-
+      Infer the transcriptional shifts in the single-cell sample, using
+      'Source:' as a reference, upon treatment with the given perturbation under
+      the defined conditions. You are given the mean cell line reactivity
+      prediction in 'Mean Cell Line prediction:' and you need to predict the
+      residual from that mean to the true final expression.
+    mean_perturbation: >-
+      Infer the transcriptional shifts in the single-cell sample, using
+      'Source:' as a reference, upon treatment with the given perturbation under
+      the defined conditions. You are given the mean perturbation prediction in
+      'Mean Perturbation prediction:' and you need to predict the residual.
+    unconditioned: >-
+      Given the stated experimental parameters, estimate the transcriptional
+      adaptation of the single-cell sample, as represented by the cell sentence
+      in 'Source:', in response to the perturbation.
+  prior_labels:
+    mean_global: "Mean Global prediction"
+    mean_cell_line: "Mean Cell Line prediction"
+    mean_perturbation: "Mean Perturbation prediction"
+    unconditioned: null
+
+# Explicit overrides of google/cellgemma-e4b generation_config.json (which ships T=1.0, top_p=0.95, top_k=64)
+sampling:
+  do_sample: true
+  temperature: 0.7
+  top_p: 1.0
+  top_k: -1
+  max_new_tokens: 8192
+  eos_tokens:
+    - "<eos>"
+    - "<turn|>"
+  repeats:
+    tier1_smoke: 5
+    tier1_full: 5
+    tier2_core: 10
+    tier3_clinical: 5
+    tier4_ablation_grid: [1, 3, 5, 10]
+
+# Precision presets (Tier 1-3 use bf16 on Colab L4; Tier 4 adds int8 on L4 and nf4 on T4)
+precisions:
+  bf16:
+    engine: "vllm"
+    fallback_engine: "hf"
+    dtype: "bfloat16"
+    colab_gpu: "L4"
+    enable_prefix_caching: true
+    gpu_memory_utilization: 0.90
+    max_model_len: 16384
+  int8:
+    engine: "hf"
+    load_in_8bit: true
+    colab_gpu: "L4"
+  nf4:
+    engine: "hf"
+    load_in_4bit: true
+    bnb_4bit_quant_type: "nf4"
+    bnb_4bit_compute_dtype: "bfloat16"
+    bnb_4bit_use_double_quant: true
+    colab_gpu: "T4"
+
+# Tier 4 truncation & hidden Space length-clamp ablation (engine.py lines 762-763)
+truncation_ablation:
+  max_new_tokens_grid: [512, 1024, 2048, 8192]
+  space_clamp_floor: 550
+  apply_clamp_modes: [false, true]
+
+# Week 1 Gate 1 Go/No-Go Thresholds
+gate1:
+  max_vllm_hf_pearson_diff: 0.015
+  min_sw900_pearson_delta: 0.65
+  min_win_rate_fraction: 0.80
+  min_wins_of_20: 16
+  max_latency_sec_per_gen: 2.5

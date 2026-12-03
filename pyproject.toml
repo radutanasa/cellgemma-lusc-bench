@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cellgemma-lusc-bench"
+version = "0.1.0"
+description = "Systematic out-of-distribution benchmarking and assay-adapted ExpressionDecoder calibration of google/cellgemma-e4b for Lung Squamous Cell Carcinoma (LUSC)."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Radu Tanasa" },
+]
+keywords = [
+  "cellgemma",
+  "lusc",
+  "perturbation-prediction",
+  "single-cell",
+  "rna-seq",
+  "benchmark",
+  "bioinformatics",
+]
+dependencies = [
+  "numpy>=1.26.0",
+  "scipy>=1.11.0",
+  "pandas>=2.1.0",
+  "pyyaml>=6.0.1",
+  "tqdm>=4.66.0",
+  "huggingface-hub>=0.25.0",
+]
+
+[project.optional-dependencies]
+gpu = [
+  "torch>=2.5.0",
+  "transformers>=5.20.0",
+  "accelerate>=1.2.0",
+  "safetensors>=0.5.0",
+  "vllm>=0.9.0",
+  "bitsandbytes>=0.45.0",
+]
+bio = [
+  "anndata>=0.10.0",
+  "scanpy>=1.10.0",
+  "datasets>=3.0.0",
+  "pyarrow>=18.0.0",
+  "duckdb>=1.1.0",
+  "rdkit>=2024.3.1",
+  "gseapy>=1.1.0",
+  "cell-eval>=0.8.2",
+]
+dev = [
+  "pytest>=8.0.0",
+  "ruff>=0.8.0",
+  "nbformat>=5.10.0",
+  "torch>=2.5.0",
+  "safetensors>=0.5.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
