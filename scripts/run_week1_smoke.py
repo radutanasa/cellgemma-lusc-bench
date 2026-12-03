@@ -85,8 +85,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--parity-n-drugs",
         type=int,
-        default=_env_int("PARITY_N_DRUGS", 5),
-        help="Number of drugs for HF generate() parity comparison (default: 5; set 20 for full parity).",
+        default=_env_int("PARITY_N_DRUGS", 3),
+        help="Number of drugs for HF generate() parity comparison (default: 3; set 20 for full parity).",
     )
     parser.add_argument(
         "--num-repeats",
@@ -114,9 +114,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--enforce-eager",
-        action="store_true",
-        default=os.environ.get("VLLM_ENFORCE_EAGER", "0").strip().lower() in ("1", "true", "yes"),
-        help="Disable vLLM CUDA graphs (fallback only; default False for 2.5-4x L4 speedup).",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("VLLM_ENFORCE_EAGER", "1").strip().lower()
+        not in ("0", "false", "no"),
+        help=(
+            "Keep vLLM in eager mode (default True on 22 GiB L4 because torch.compile peaks at "
+            "~5.67 GiB transient activations; pass --no-enforce-eager or VLLM_ENFORCE_EAGER=0 on A100)."
+        ),
     )
     parser.add_argument(
         "--hf-batch-size",

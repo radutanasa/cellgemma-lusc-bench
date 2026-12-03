@@ -32,7 +32,9 @@ class VLLMGenerationConfig:
     max_model_len: int = 14336
     max_num_batched_tokens: int | None = 4096
     max_num_seqs: int | None = 16
-    enforce_eager: bool = False
+    # Default True for 22 GiB Colab L4: torch.compile peaks at ~5.67 GiB transient activations,
+    # leaving 0 KV blocks on L4; set False (VLLM_ENFORCE_EAGER=0) on A100.
+    enforce_eager: bool = True
     disable_cutedsl_warmup: bool = True
     disable_v1_multiprocessing: bool = True
     chunk_size: int = 5
@@ -108,6 +110,28 @@ def build_vllm_sampling_params(tokenizer: Any, cfg: VLLMGenerationConfig) -> Any
     )
 
 
+def _cleanup_vllm_resources() -> None:
+    """Best-effort teardown of vLLM distributed state and CUDA cache."""
+    import gc
+
+    import torch
+
+    try:
+        from vllm.distributed.parallel_state import (  # type: ignore[import-not-found]
+            destroy_distributed_environment,
+            destroy_model_parallel,
+        )
+
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    except Exception:
+        pass
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 class VLLMCellGemmaRunner:
     """Prefix-cached vLLM runner that checkpoints every completed `prompt_id` to Drive JSONL."""
 
@@ -118,7 +142,11 @@ class VLLMCellGemmaRunner:
         from vllm import LLM  # type: ignore[import-not-found]
 
         self.cfg = cfg
-        self.llm = LLM(**build_vllm_llm_kwargs(cfg))
+        try:
+            self.llm = LLM(**build_vllm_llm_kwargs(cfg))
+        except Exception:
+            _cleanup_vllm_resources()
+            raise
         self.tokenizer = self.llm.get_tokenizer()
         self.sampling_params = build_vllm_sampling_params(self.tokenizer, cfg)
 
@@ -199,24 +227,6 @@ class VLLMCellGemmaRunner:
 
     def close(self) -> None:
         """Release vLLM GPU memory and distributed state cleanly before HF parity on L4."""
-        import gc
-
-        import torch
-
         if hasattr(self, "llm"):
             del self.llm
-
-        try:
-            from vllm.distributed.parallel_state import (  # type: ignore[import-not-found]
-                destroy_distributed_environment,
-                destroy_model_parallel,
-            )
-
-            destroy_model_parallel()
-            destroy_distributed_environment()
-        except Exception:
-            pass
-
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _cleanup_vllm_resources()

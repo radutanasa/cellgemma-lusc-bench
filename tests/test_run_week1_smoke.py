@@ -17,6 +17,7 @@ def _load_script_module():
 def test_run_week1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
     monkeypatch.delenv("TOP_N_DRUGS", raising=False)
     monkeypatch.delenv("PARITY_N_DRUGS", raising=False)
+    monkeypatch.delenv("VLLM_ENFORCE_EAGER", raising=False)
     monkeypatch.delenv("DRIVE_ROOT", raising=False)
 
     mod = _load_script_module()
@@ -25,10 +26,10 @@ def test_run_week1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
     args_default = parser.parse_args([])
     assert args_default.model_id == "google/cellgemma-e4b"
     assert args_default.top_n_drugs == 20
-    assert args_default.parity_n_drugs == 5
+    assert args_default.parity_n_drugs == 3
     assert args_default.vllm_chunk_size == 5
     assert args_default.shards_per_plate == 30
-    assert args_default.enforce_eager is False
+    assert args_default.enforce_eager is True
     assert args_default.num_repeats == 5
     assert args_default.max_new_tokens == 8192
     assert args_default.auto_unassign is False
@@ -42,6 +43,7 @@ def test_run_week1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
             "5",
             "--num-repeats",
             "3",
+            "--no-enforce-eager",
             "--skip-gpu-check",
             "--skip-hf-parity",
             "--auto-unassign",
@@ -50,6 +52,7 @@ def test_run_week1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
     assert args_custom.top_n_drugs == 10
     assert args_custom.parity_n_drugs == 5
     assert args_custom.num_repeats == 3
+    assert args_custom.enforce_eager is False
     assert args_custom.skip_gpu_check is True
     assert args_custom.skip_hf_parity is True
     assert args_custom.auto_unassign is True

@@ -4,6 +4,8 @@ import os
 import sys
 import types
 
+import pytest
+
 from cellgemma_lusc.inference.vllm_runner import (
     VLLMCellGemmaRunner,
     VLLMGenerationConfig,
@@ -11,7 +13,12 @@ from cellgemma_lusc.inference.vllm_runner import (
 )
 
 
-def _install_fake_vllm(monkeypatch, with_kernel_config: bool = True, cutedsl_kwarg: bool = True):
+def _install_fake_vllm(
+    monkeypatch,
+    with_kernel_config: bool = True,
+    cutedsl_kwarg: bool = True,
+    fail_init: bool = False,
+):
     captured: dict = {"llm_kwargs": None, "destroyed_mp": False, "destroyed_dist": False}
 
     fake_vllm = types.ModuleType("vllm")
@@ -49,6 +56,8 @@ def _install_fake_vllm(monkeypatch, with_kernel_config: bool = True, cutedsl_kwa
         def __init__(self, **kwargs):
             captured["llm_kwargs"] = kwargs
             captured["v1_mp_env"] = os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING")
+            if fail_init:
+                raise RuntimeError("Simulated OOM during LLM init")
 
         def get_tokenizer(self):
             return _FakeTokenizer()
@@ -79,7 +88,7 @@ def test_vllm_runner_l4_safe_kwargs_kernel_config_and_close(monkeypatch):
     assert cfg.max_model_len == 14336
     assert cfg.max_num_batched_tokens == 4096
     assert cfg.max_num_seqs == 16
-    assert cfg.enforce_eager is False
+    assert cfg.enforce_eager is True
     assert cfg.disable_cutedsl_warmup is True
     assert cfg.disable_v1_multiprocessing is True
 
@@ -90,7 +99,7 @@ def test_vllm_runner_l4_safe_kwargs_kernel_config_and_close(monkeypatch):
     assert llm_kwargs["max_model_len"] == 14336
     assert llm_kwargs["max_num_batched_tokens"] == 4096
     assert llm_kwargs["max_num_seqs"] == 16
-    assert llm_kwargs["enforce_eager"] is False
+    assert llm_kwargs["enforce_eager"] is True
     assert llm_kwargs["kernel_config"].enable_cutedsl_warmup is False
 
     runner.close()
@@ -118,3 +127,11 @@ def test_vllm_runner_respects_existing_v1_mp_env(monkeypatch):
     assert captured["v1_mp_env"] == "1"
     assert "kernel_config" not in captured["llm_kwargs"]
     runner.close()
+
+
+def test_vllm_runner_cleans_up_on_init_failure(monkeypatch):
+    captured = _install_fake_vllm(monkeypatch, fail_init=True)
+    with pytest.raises(RuntimeError, match="Simulated OOM"):
+        VLLMCellGemmaRunner(VLLMGenerationConfig())
+    assert captured["destroyed_mp"] is True
+    assert captured["destroyed_dist"] is True
