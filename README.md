@@ -19,18 +19,41 @@ The benchmark is designed to run end-to-end under **Google Colab AI Pro+ (200 co
 
 1. **Google Drive persistence:** Mount Google Drive at `/content/drive/MyDrive/cellgemma-lusc-bench/` for cached processed datasets (`data/processed/`) and per-prompt resumable JSONL checkpoints (`results/predictions/`).
 2. **Ephemeral local SSD for model weights:** Set `HF_HOME=/content/hf_cache` so the 15.6 GB `google/cellgemma-e4b` checkpoint downloads to fast local Colab NVMe SSD per session rather than consuming Google Drive quota.
-3. **Resumable JSONL checkpointing:** Every runner (`vllm_runner.py`, `hf_runner.py`) commits completed `prompt_id` rows atomically (`flush` + `fsync`) and skips completed IDs on resume.
-4. **Automatic idle shutdown:** Unattended batch notebooks end with a guarded `AUTO_UNASSIGN = True` cell invoking `google.colab.runtime.unassign()`.
+3. **Ephemeral `.env` / dual-mode secrets:** Keep `GITHUB_TOKEN` and `HF_TOKEN` in a gitignored local `.env` file and upload it only to ephemeral `/content/.env` via `colab upload` (never Google Drive, never raw `--env TOKEN=...` on shell history); in Colab Web UI, `load_colab_secrets()` falls back cleanly to Colab Secrets (`google.colab.userdata`).
+4. **Resumable JSONL checkpointing:** Every runner (`vllm_runner.py`, `hf_runner.py`) commits completed `prompt_id` rows atomically (`flush` + `fsync`) and skips completed IDs on resume.
+5. **Clean runtime shutdown:** Release CLI sessions via `colab stop -s <session>`; for unattended Colab Web UI runs, set `AUTO_UNASSIGN_RUNTIME=1` so `google.colab.runtime.unassign()` disconnects automatically.
 
 ## Quickstart — Week 1 `SW 900` Smoke Test (Colab L4)
 
-1. Open `notebooks/01_week1_smoke_sw900.ipynb` in Google Colab and select **Runtime → Change runtime type → L4 GPU (High-RAM)**.
-2. Run all cells top-to-bottom:
-   - Verifies CUDA `bfloat16` and ≥22 GB VRAM, mounts Google Drive, installs `cellgemma_lusc` (`pip install -e .`) and GPU/bio packages.
-   - Pulls `google/cellgemma-e4b` to `/content/hf_cache` and validates the Gemma 4 turn wrapper (`add_special_tokens=False`, no double `<bos>`) and `decoders/tahoe/model.safetensors` (`strict=True`).
-   - Streams & caches 20 active `SW 900` (`CVCL_1731`) drugs + plate-matched `DMSO_TF` controls from `tahoebio/Tahoe-100M` (strictly stripping the negative row-0 CLS token, $k=20$ micro-pseudobulks, $S=1{,}543$ + `log1p`).
-   - Runs resumable `vLLM` ($M=5$, $T=0.7$, `top_p=1.0`, `max_new_tokens=8192`) and HF `generate()` parity inference, reconstructs expression with `decoders/tahoe`, and prints the **GATE 1 PASS / FAIL** report.
-   - Disconnects the runtime cleanly when `AUTO_UNASSIGN = True`.
+### Option A: Google Colab CLI (Recommended Primary Driver, `google-colab-cli >= 0.8.0`)
+
+```bash
+# One-time setup & OAuth2 login (also verifies Compute Unit balance)
+uv tool install google-colab-cli
+colab usage
+
+# Provision an L4 (24 GB VRAM, ~53 GB RAM) session & mount Drive (one browser OAuth click)
+colab new -s w1 --gpu L4
+colab drivemount -s w1
+
+# Upload gitignored local .env to ephemeral /content/.env (wiped on `colab stop`)
+colab upload -s w1 .env /content/.env
+
+# Execute the full Week 1 smoke-test notebook (--timeout 0 prevents 30s idle-output abort)
+colab exec -s w1 -f notebooks/01_week1_smoke_sw900.ipynb --timeout 0
+
+# Or, once deps + cellgemma_lusc are installed in session `w1`, run the thin Python runner:
+colab exec -s w1 -f scripts/run_week1_smoke.py --timeout 0
+
+# Release the L4 VM cleanly so idle runtimes never burn compute units
+colab stop -s w1
+```
+
+### Option B: Google Colab Web UI (Browser)
+
+1. Add `GITHUB_TOKEN` (if repo is private) and `HF_TOKEN` in Colab's **Secrets** sidebar (`userdata`).
+2. Open `notebooks/01_week1_smoke_sw900.ipynb` in Google Colab and select **Runtime → Change runtime type → L4 GPU (High-RAM)**.
+3. Optionally set `os.environ["AUTO_UNASSIGN_RUNTIME"] = "1"` for unattended shutdown, then run all cells top-to-bottom.
 
 ## Local Development & Unit Tests (CPU, No 15.6 GB Weight Download)
 
@@ -56,6 +79,7 @@ cellgemma-lusc-bench/
 │   └── decoder_cv.yaml                # Nested LOSO/LOCO/LOPO CV & asymmetric alpha sweep config
 ├── src/cellgemma_lusc/
 │   ├── checkpoint.py                  # Atomic resumable JSONL store, Drive/hf_cache paths & Colab unassign()
+│   ├── colab_env.py                   # Unified .env + userdata secret loader, Drive mount guard & unassign toggle
 │   ├── data/tahoe_sw900.py            # SW 900 (CVCL_1731) streaming, CLS strip, micro-pseudobulks (S=1543, log1p)
 │   ├── prompts/builder.py             # Table M.2 prompt builder & strict Gemma 4 turn wrapper
 │   ├── inference/
@@ -64,8 +88,10 @@ cellgemma-lusc-bench/
 │   │   └── vllm_runner.py             # Prefix-cached vLLM runner
 │   ├── decoder/expression_decoder.py  # Exact ExpressionDecoder (2,593 linear / 2,619 total params) + Eq. M.9/M.10
 │   └── evaluation/metrics.py          # Pearson Delta, Mean-Shift, Top-K DEG R^2, Spearman LFC, Dir Match & Gate 1
+├── scripts/
+│   └── run_week1_smoke.py             # Thin CLI runner for `colab exec -f ... --timeout 0` & standalone Python
 ├── notebooks/
-│   └── 01_week1_smoke_sw900.ipynb     # Week 1 Colab L4 smoke test & Gate 1 evaluator
+│   └── 01_week1_smoke_sw900.ipynb     # Dual-mode (Colab CLI + Web UI) Week 1 L4 smoke test & Gate 1 evaluator
 └── tests/                             # Fast CPU pytest unit tests
 ```
 

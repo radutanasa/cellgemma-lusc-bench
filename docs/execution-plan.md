@@ -237,11 +237,19 @@ Every baseline is evaluated on the exact same canonical HGNC protein-coding gene
 | **RunPod / Vast.ai (1× RTX 4090 / A100 80 GB)** *(Fallback)* | Cloud GPU Marketplace | €0.32–€1.96/hr (**€15–€45 total**) | Fallback if uninterrupted long CLI sessions or >200 CUs are ever needed | Persistent network disk and no browser session timeouts; unnecessary unless Colab CUs are exhausted. |
 | **University GPU Node (RTX 4090 / A100)** *(Fallback)* | Academic Cluster | **€0** | Zero-cost fallback for heavy reruns or Paper #1 | Free compute when available; requires institutional Slurm/cluster access. |
 
-**Colab Operational Guardrails (Mandatory for Every Notebook):**
-1. **Google Drive Persistence (`/content/drive/MyDrive/cellgemma-lusc-bench/`):** Mount Google Drive at startup and store *only* processed datasets (`data/processed/`, including the one-time filtered `GSE243013` LUSC immune `.h5ad`), per-contrast resumable JSONL prediction checkpoints (`results/predictions/`), trained LUSC decoders (`results/decoders/`), and metric tables/figures (`results/metrics/`, `results/figures/`). Total persistent Drive footprint stays **~15–20 GB**.
-2. **Ephemeral Local SSD for 15.6 GB Model Weights (`/content/hf_cache`):** Always set `HF_HOME=/content/hf_cache` and `HF_HUB_CACHE=/content/hf_cache/hub` so `google/cellgemma-e4b` (15.6 GB) downloads directly onto Colab's fast local NVMe SSD each session (~2–3 min) instead of consuming Google Drive quota or suffering slow Drive FUSE reads.
-3. **Resumable Per-Prompt JSONL Checkpointing:** Every inference runner (`vllm_runner.py` and `hf_runner.py`) writes each completed `prompt_id` atomically (`flush` + `fsync`) to Drive JSONL and skips already-completed IDs on restart — making Colab session disconnects completely lossless.
-4. **Automatic Idle-Runtime Shutdown:** End every unattended batch notebook with a guarded `AUTO_UNASSIGN = True` cell that calls `google.colab.runtime.unassign()` so an idle L4/A100 runtime never burns compute units after a batch completes.
+**Colab Operational Guardrails (Mandatory for Every Run — Colab CLI Primary + Web UI Compatible):**
+1. **Official `google-colab-cli` Driver (`uv tool install google-colab-cli`, `>= 0.8.0`):** Provision, monitor CUs (`colab usage`), execute, and tear down runtimes directly from the local terminal:
+   ```bash
+   colab new -s w1 --gpu L4                      # L4 24 GB (~53 GB RAM); use --gpu T4 or --high-mem (CPU/T4/A100) as needed
+   colab drivemount -s w1                        # One interactive browser OAuth click per session
+   colab upload -s w1 .env /content/.env         # Ephemeral session-only secrets (never Drive, never --env TOKEN=... in argv)
+   colab exec -s w1 -f scripts/run_week1_smoke.py --timeout 0   # --timeout 0 avoids 30s idle-output abort during 15.6 GB pulls
+   colab stop -s w1                              # Immediate official /tun/m/unassign/ teardown
+   ```
+2. **Google Drive Persistence (`/content/drive/MyDrive/cellgemma-lusc-bench/`):** Store *only* processed datasets (`data/processed/`, including the one-time filtered `GSE243013` LUSC immune `.h5ad`), per-contrast resumable JSONL prediction checkpoints (`results/predictions/`), trained LUSC decoders (`results/decoders/`), and metric tables/figures (`results/metrics/`, `results/figures/`). Total persistent Drive footprint stays **~15–20 GB**. `ensure_drive_mounted()` skips inline `drive.mount()` whenever `/content/drive/MyDrive` already exists from `colab drivemount`.
+3. **Ephemeral Local SSD for 15.6 GB Model Weights (`/content/hf_cache`):** Always set `HF_HOME=/content/hf_cache` and `HF_HUB_CACHE=/content/hf_cache/hub` so `google/cellgemma-e4b` (15.6 GB) downloads directly onto Colab's fast local NVMe SSD each session (~2–3 min) instead of consuming Google Drive quota or suffering slow Drive FUSE reads.
+4. **Resumable Per-Prompt JSONL Checkpointing:** Every inference runner (`vllm_runner.py` and `hf_runner.py`) writes each completed `prompt_id` atomically (`flush` + `fsync`) to Drive JSONL and skips already-completed IDs on restart — making Colab session disconnects completely lossless.
+5. **Clean Runtime Teardown:** Release CLI sessions via `colab stop -s <name>`. For unattended Colab Web UI runs, export `AUTO_UNASSIGN_RUNTIME=1` so `google.colab.runtime.unassign()` disconnects automatically without killing interactive CLI sessions prematurely.
 
 ### 4.3 Reproducible Repository Layout & Open-Science Release Checklist
 
@@ -258,6 +266,7 @@ cellgemma-lusc-bench/
 │   └── decoder_cv.yaml                # Nested LOSO/LOCO/LOPO CV & alpha in {1,5,10,25,50} sweep
 ├── src/cellgemma_lusc/
 │   ├── checkpoint.py                  # Atomic resumable JSONL store, Drive/hf_cache setup, Colab runtime.unassign()
+│   ├── colab_env.py                   # Unified .env + userdata secret loader, Drive mount guard & AUTO_UNASSIGN toggle
 │   ├── data/
 │   │   └── tahoe_sw900.py             # Streaming SW 900 (CVCL_1731), row-0 CLS strip, k=20 pseudobulks, S=1543 log1p
 │   ├── prompts/
@@ -270,7 +279,9 @@ cellgemma-lusc-bench/
 │   │   └── expression_decoder.py      # Exact ExpressionDecoder (2,593 linear / 2,619 total params), Eq. M.9 & M.10
 │   └── evaluation/
 │       └── metrics.py                 # Pearson Delta, Mean-Shift, Top-K DEG R^2, Spearman LFC, Dir Match, Gate 1
-├── notebooks/                         # Thin, resumable Google Colab notebooks (logic lives in src/cellgemma_lusc/)
+├── scripts/
+│   └── run_week1_smoke.py             # Thin CLI runner for `colab exec -f ... --timeout 0` & standalone Python
+├── notebooks/                         # Thin, dual-mode (Colab CLI + Web UI) notebooks (logic lives in src/cellgemma_lusc/)
 │   ├── 01_week1_smoke_sw900.ipynb     # Week 1 L4 smoke test: 20 SW 900 drugs, vLLM vs HF parity, Gate 1
 │   ├── 02_tier1_tahoe_sw900.ipynb     # Tier 1 full SW 900 (100 active drugs) [Week 2]
 │   ├── 03_tier2_geo_unseen.ipynb      # Tier 2 unseen LUSC contrasts + baselines [Weeks 2-3]
