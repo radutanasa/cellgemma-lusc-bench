@@ -19,6 +19,7 @@ NB_PATH = NOTEBOOKS_DIR / "01_week1_smoke_sw900.ipynb"
 TIER1_NB_PATH = NOTEBOOKS_DIR / "02_tier1_sw900_100drugs.ipynb"
 TIER2_NB_PATH = NOTEBOOKS_DIR / "03_tier2_geo_lusc_prep.ipynb"
 WEEK3_NB_PATH = NOTEBOOKS_DIR / "04_tier2_inference_and_baselines.ipynb"
+WEEK4_NB_PATH = NOTEBOOKS_DIR / "05_week4_lusc_bulk_decoder.ipynb"
 ALL_NOTEBOOKS = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
 
 
@@ -349,4 +350,58 @@ def test_week3_notebook_split_phase_execution_has_no_undefined_names():
     # Setup + Phase B resuming directly at B.4 publication stats cell (15) from Drive CSVs
     phase_b_resume_stats = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 11, 15, 16))
     _assert_no_ruff_name_errors(phase_b_resume_stats, label="04_tier2 Setup + Phase B (resume B.4 stats)")
+
+
+def test_week4_notebook_valid_nbformat_and_cpu_guardrails():
+    raw = json.loads(WEEK4_NB_PATH.read_text(encoding="utf-8"))
+    assert raw["nbformat"] == 4
+    assert raw["nbformat_minor"] >= 5
+    assert isinstance(raw["cells"], list) and len(raw["cells"]) >= 12
+    # Pure CPU High-RAM notebook (0 GPU CUs): must not pin a GPU type
+    assert "gpuType" not in raw["metadata"].get("colab", {})
+
+    nb = nbformat.reads(WEEK4_NB_PATH.read_text(encoding="utf-8"), as_version=4)
+    nbformat.validate(nb)
+
+    full_source = "\n".join("".join(cell.get("source", [])) for cell in raw["cells"])
+    assert "/content/drive/MyDrive/cellgemma-lusc-bench" in full_source
+    assert "/content/.env" in full_source
+    assert "load_colab_secrets" in full_source
+    assert "ensure_drive_mounted" in full_source
+    assert 'Path("/content/drive/MyDrive").is_dir()' in full_source
+    assert "importlib.invalidate_caches()" in full_source
+    assert "sys.path.insert(0, src_dir)" in full_source
+    assert "should_auto_unassign" in full_source
+    assert "unassign_colab_runtime" in full_source
+    assert "run_nested_lusc_bulk_decoder_cv" in full_source
+    assert "run_alpha_grid_diagnostic_cv" in full_source
+    assert "run_posthoc_calibration_ablation_cv" in full_source
+    assert "evaluate_gate4_lusc_bulk_decoder" in full_source
+    assert "fit_full_tier2_lusc_bulk_decoder" in full_source
+    assert "save_lusc_bulk_decoder_artifact" in full_source
+    assert "load_lusc_bulk_decoder_artifact" in full_source
+    assert "evaluate_lusc_decoder_on_hcc15_audit" in full_source
+    assert "week4_gate4_verdict.json" in full_source
+
+
+def test_week4_notebook_split_stage_execution_has_no_undefined_names():
+    """Verify resumable Week 4 CPU notebook stages run cleanly after Bootstrap (no F821/F811)."""
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(WEEK4_NB_PATH)}
+
+    # Full sequential execution
+    full_seq = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 6, 8, 10, 12))
+    _assert_no_ruff_name_errors(full_seq, label="05_week4 full sequential")
+
+    # Skip optional secondary ablations cell (8)
+    skip_ablations = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 6, 10, 12))
+    _assert_no_ruff_name_errors(skip_ablations, label="05_week4 skip ablations")
+
+    # Resume directly at Gate 4 stats + full refit from saved Drive OOF NPZ checkpoints
+    resume_gate4 = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 10, 12))
+    _assert_no_ruff_name_errors(resume_gate4, label="05_week4 resume Gate 4 + full refit")
+
+    # Standalone full refit & quarantined HCC15 audit
+    refit_only = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 12))
+    _assert_no_ruff_name_errors(refit_only, label="05_week4 standalone full refit")
+
 
