@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
+import inspect
 import os
+import sys
 import time
+import types
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,11 +99,37 @@ def _build_cudagraph_only_compilation_config() -> Any | None:
         return None
 
 
-def _build_kernel_config(disable_cutedsl_warmup: bool) -> Any | None:
-    """Construct `KernelConfig(enable_cutedsl_warmup=False)` when supported by installed vLLM.
+MINIMAX_MSA_WARMUP_MODULE = "vllm.model_executor.warmup.minimax_m3_msa_warmup"
 
-    Workaround for vLLM 0.34.0 where `enable_cutedsl_warmup=True` imports `cutlass`
-    on Colab even for `Gemma4ForCausalLM`, raising `ModuleNotFoundError`.
+
+def _kernel_config_supported_fields(kernel_cls: Any) -> set[str] | None:
+    """Return accepted keyword field names of `KernelConfig`, or None if unrestricted (`**kwargs`)."""
+    fields: set[str] = set()
+    dc_fields = getattr(kernel_cls, "__dataclass_fields__", None)
+    if isinstance(dc_fields, dict):
+        fields.update(dc_fields.keys())
+    pyd_fields = getattr(kernel_cls, "model_fields", None)
+    if isinstance(pyd_fields, dict):
+        fields.update(pyd_fields.keys())
+    try:
+        sig = inspect.signature(kernel_cls)
+        for name, param in sig.parameters.items():
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                return None
+            if name != "self":
+                fields.add(name)
+    except (TypeError, ValueError):
+        pass
+    return fields
+
+
+def _build_kernel_config(disable_cutedsl_warmup: bool) -> Any | None:
+    """Construct `KernelConfig` disabling CuTeDSL / JIT warmup when supported by installed vLLM.
+
+    In vLLM 0.34.0, `KernelConfig` exposes both deprecated `enable_cutedsl_warmup` and
+    `enable_jit_warmup` (both default True). Inspects both `vllm.config` and
+    `vllm.config.kernel` and sets every supported warmup flag to `False` without silently
+    dropping `enable_cutedsl_warmup=False`.
     """
     if not disable_cutedsl_warmup:
         return None
@@ -114,10 +144,57 @@ def _build_kernel_config(disable_cutedsl_warmup: bool) -> Any | None:
             continue
     if kernel_cls is None:
         return None
-    try:
-        return kernel_cls(enable_cutedsl_warmup=False)
-    except TypeError:
+
+    supported = _kernel_config_supported_fields(kernel_cls)
+    candidate_flags = ("enable_cutedsl_warmup", "enable_jit_warmup")
+    if supported is None:
+        desired = {flag: False for flag in candidate_flags}
+    else:
+        desired = {flag: False for flag in candidate_flags if flag in supported}
+
+    if not desired:
         return None
+
+    try:
+        return kernel_cls(**desired)
+    except TypeError:
+        # Retry with enable_cutedsl_warmup alone if enable_jit_warmup was rejected
+        if "enable_cutedsl_warmup" in desired and len(desired) > 1:
+            try:
+                return kernel_cls(enable_cutedsl_warmup=False)
+            except TypeError:
+                return None
+        return None
+
+
+def _install_missing_cutlass_warmup_guard() -> bool:
+    """Install a surgical no-op shim for vLLM 0.34.0's unguarded `minimax_m3_msa_warmup` import.
+
+    Upstream `vllm==0.34.0` (`vllm/model_executor/warmup/kernel_warmup.py:366-372`)
+    unconditionally imports `vllm.model_executor.warmup.minimax_m3_msa_warmup` on every CUDA
+    GPU regardless of `enable_cutedsl_warmup=False`, `enable_jit_warmup=False`, model type
+    (`Gemma4ForCausalLM`), or SM architecture (L4 = SM 8.9). That module has top-level
+    imports into `vllm.models.minimax_m3.nvidia.ops.index_decode_score` (`import cutlass`),
+    crashing with `ModuleNotFoundError: No module named 'cutlass'` whenever `cutlass` is
+    absent, even though `minimax_m3_msa_warmup()` is a no-op for non-MiniMax / non-SM100 runs.
+
+    Returns True if the guard shim was installed, False if `cutlass` is already importable
+    or the module is already loaded.
+    """
+    importlib.invalidate_caches()
+    if importlib.util.find_spec("cutlass") is not None:
+        return False
+    if MINIMAX_MSA_WARMUP_MODULE in sys.modules:
+        return False
+
+    shim = types.ModuleType(MINIMAX_MSA_WARMUP_MODULE)
+
+    def minimax_m3_msa_warmup(_worker: Any) -> None:
+        return None
+
+    shim.minimax_m3_msa_warmup = minimax_m3_msa_warmup  # type: ignore[attr-defined]
+    sys.modules[MINIMAX_MSA_WARMUP_MODULE] = shim
+    return True
 
 
 def build_vllm_llm_kwargs(cfg: VLLMGenerationConfig) -> dict[str, Any]:
@@ -210,6 +287,8 @@ class VLLMCellGemmaRunner:
     def __init__(self, cfg: VLLMGenerationConfig) -> None:
         if cfg.disable_v1_multiprocessing:
             os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        if cfg.disable_cutedsl_warmup:
+            _install_missing_cutlass_warmup_guard()
 
         from vllm import LLM  # type: ignore[import-not-found]
 

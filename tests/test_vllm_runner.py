@@ -7,8 +7,10 @@ import types
 import pytest
 
 from cellgemma_lusc.inference.vllm_runner import (
+    MINIMAX_MSA_WARMUP_MODULE,
     VLLMCellGemmaRunner,
     VLLMGenerationConfig,
+    _install_missing_cutlass_warmup_guard,
     build_vllm_llm_kwargs,
     build_vllm_sampling_params,
     resolve_vllm_cudagraph_only,
@@ -214,3 +216,56 @@ def test_resolve_vllm_cudagraph_only_env_and_sampling_params_unchanged(monkeypat
     assert sp.kwargs["top_k"] == -1
     assert sp.kwargs["max_tokens"] == 8192
     assert sp.kwargs["stop_token_ids"] == [1, 107]
+
+
+def test_vllm_kernel_config_found_in_submodule_and_disables_jit_warmup(monkeypatch):
+    """Verify KernelConfig in vllm.config.kernel sets both enable_cutedsl_warmup & enable_jit_warmup=False."""
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm_config = types.ModuleType("vllm.config")  # intentionally lacks KernelConfig
+    fake_vllm_config_kernel = types.ModuleType("vllm.config.kernel")
+
+    class _KernelConfigV034:
+        def __init__(self, enable_cutedsl_warmup: bool = True, enable_jit_warmup: bool = True):
+            self.enable_cutedsl_warmup = enable_cutedsl_warmup
+            self.enable_jit_warmup = enable_jit_warmup
+
+    fake_vllm_config_kernel.KernelConfig = _KernelConfigV034  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.config", fake_vllm_config)
+    monkeypatch.setitem(sys.modules, "vllm.config.kernel", fake_vllm_config_kernel)
+
+    kwargs = build_vllm_llm_kwargs(VLLMGenerationConfig(disable_cutedsl_warmup=True))
+    assert "kernel_config" in kwargs
+    assert kwargs["kernel_config"].enable_cutedsl_warmup is False
+    assert kwargs["kernel_config"].enable_jit_warmup is False
+
+
+def test_missing_cutlass_warmup_guard_blocks_vllm034_minimax_m3_import_crash(monkeypatch):
+    """Verify VLLMCellGemmaRunner installs the no-op minimax_m3_msa_warmup shim when cutlass is absent."""
+    monkeypatch.delitem(sys.modules, MINIMAX_MSA_WARMUP_MODULE, raising=False)
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None if name == "cutlass" else object())
+
+    # Simulate vLLM 0.34.0 kernel_warmup unconditionally importing minimax_m3_msa_warmup inside LLM init
+    captured = _install_fake_vllm(monkeypatch, with_kernel_config=True, cutedsl_kwarg=True)
+    orig_llm = sys.modules["vllm"].LLM
+
+    class _WarmupSimLLM(orig_llm):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            mod = __import__(MINIMAX_MSA_WARMUP_MODULE, fromlist=["minimax_m3_msa_warmup"])
+            captured["warmup_result"] = mod.minimax_m3_msa_warmup(self)
+
+    sys.modules["vllm"].LLM = _WarmupSimLLM  # type: ignore[attr-defined]
+
+    runner = VLLMCellGemmaRunner(VLLMGenerationConfig(disable_cutedsl_warmup=True))
+    assert MINIMAX_MSA_WARMUP_MODULE in sys.modules
+    assert captured["warmup_result"] is None
+    assert captured["llm_kwargs"]["kernel_config"].enable_cutedsl_warmup is False
+    runner.close()
+
+    # When cutlass IS installed, the guard must be a no-op and leave sys.modules untouched
+    monkeypatch.delitem(sys.modules, MINIMAX_MSA_WARMUP_MODULE, raising=False)
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    assert _install_missing_cutlass_warmup_guard() is False
+    assert MINIMAX_MSA_WARMUP_MODULE not in sys.modules
