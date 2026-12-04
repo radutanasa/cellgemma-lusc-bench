@@ -1,12 +1,86 @@
-"""Validate nbformat structure and dual-mode guardrails in notebooks/01_week1_smoke_sw900.ipynb."""
+"""Validate nbformat structure, syntax, undefined names, imports, and guardrails for all notebooks."""
 
+import ast
+import importlib
+import inspect
 import json
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
+import nbformat
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-NB_PATH = REPO_ROOT / "notebooks" / "01_week1_smoke_sw900.ipynb"
-TIER1_NB_PATH = REPO_ROOT / "notebooks" / "02_tier1_sw900_100drugs.ipynb"
-TIER2_NB_PATH = REPO_ROOT / "notebooks" / "03_tier2_geo_lusc_prep.ipynb"
+NOTEBOOKS_DIR = REPO_ROOT / "notebooks"
+NB_PATH = NOTEBOOKS_DIR / "01_week1_smoke_sw900.ipynb"
+TIER1_NB_PATH = NOTEBOOKS_DIR / "02_tier1_sw900_100drugs.ipynb"
+TIER2_NB_PATH = NOTEBOOKS_DIR / "03_tier2_geo_lusc_prep.ipynb"
+ALL_NOTEBOOKS = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
+
+
+def _strip_ipython_magics(src: str) -> str:
+    """Normalize IPython %/%% magics and ! shell commands (including backslash continuations)."""
+    lines = src.splitlines()
+    out: list[str] = []
+    in_magic_cont = False
+    in_cell_magic = False
+    for line in lines:
+        stripped = line.lstrip()
+        if in_cell_magic:
+            out.append("pass  # cell magic body")
+            continue
+        if in_magic_cont:
+            out.append("pass  # magic continuation")
+            in_magic_cont = line.rstrip().endswith("\\")
+            continue
+        if stripped.startswith("%%"):
+            out.append("pass  # cell magic")
+            in_cell_magic = True
+            continue
+        if stripped.startswith(("%", "!")):
+            out.append("pass  # line magic or shell")
+            in_magic_cont = line.rstrip().endswith("\\")
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _load_code_cells(nb_path: Path) -> list[tuple[int, str]]:
+    raw = json.loads(nb_path.read_text(encoding="utf-8"))
+    return [
+        (idx, "".join(cell.get("source", [])))
+        for idx, cell in enumerate(raw["cells"])
+        if cell.get("cell_type") == "code"
+    ]
+
+
+def _ruff_executable() -> str:
+    venv_ruff = Path(sys.executable).parent / "ruff"
+    if venv_ruff.is_file():
+        return str(venv_ruff)
+    found = shutil.which("ruff")
+    if found:
+        return found
+    raise FileNotFoundError("ruff executable not found in active venv or PATH.")
+
+
+def _assert_no_ruff_name_errors(code: str, label: str) -> None:
+    with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+        tf.write(code)
+        tmp_path = Path(tf.name)
+    try:
+        res = subprocess.run(
+            [_ruff_executable(), "check", "--select", "E9,F821,F822,F823,F811", str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"Ruff syntax/undefined-name errors in {label}:\n{res.stdout}\n{res.stderr}"
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def test_week1_notebook_valid_nbformat_and_guardrails():
@@ -114,3 +188,98 @@ def test_tier2_notebook_valid_nbformat_and_cpu_guardrails():
     assert "build_tier2_drug_fingerprints" in full_source
     assert "fetch_uniprot_canonical_sequence" in full_source
     assert "extract_esm2_embeddings" in full_source
+
+
+@pytest.mark.parametrize("nb_path", ALL_NOTEBOOKS, ids=lambda p: p.name)
+def test_all_notebooks_nbformat_ast_ruff_and_imports(nb_path: Path):
+    """Verify every notebook validates under nbformat, ast.parse, ruff F821, and live symbol lookup."""
+    nb = nbformat.reads(nb_path.read_text(encoding="utf-8"), as_version=4)
+    nbformat.validate(nb)
+
+    code_cells = _load_code_cells(nb_path)
+    assert code_cells, f"No code cells found in {nb_path.name}"
+
+    cleaned_cells: list[tuple[int, str]] = []
+    for idx, src in code_cells:
+        cleaned = _strip_ipython_magics(src)
+        try:
+            ast.parse(cleaned, filename=f"{nb_path.name}:cell_{idx}")
+        except SyntaxError as exc:
+            pytest.fail(
+                f"SyntaxError in {nb_path.name} cell {idx} line {exc.lineno}: {exc.msg}\n"
+                f"Offending text: {exc.text!r}"
+            )
+        cleaned_cells.append((idx, cleaned))
+
+    combined = "\n\n".join(f"# === CELL {idx} ===\n{src}" for idx, src in cleaned_cells)
+    _assert_no_ruff_name_errors(combined, label=f"{nb_path.name} (full sequential)")
+
+    # Verify every `from cellgemma_lusc... import ...` resolves to a real attribute and valid kwargs
+    tree = ast.parse(combined, filename=nb_path.name)
+    imported_symbols: dict[str, tuple[str, object]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("cellgemma_lusc"):
+            mod = importlib.import_module(node.module)
+            for alias in node.names:
+                assert hasattr(mod, alias.name), (
+                    f"{nb_path.name}: missing symbol {alias.name!r} in {node.module!r}"
+                )
+                asname = alias.asname or alias.name
+                imported_symbols[asname] = (f"{node.module}.{alias.name}", getattr(mod, alias.name))
+
+    assert imported_symbols, f"Expected cellgemma_lusc imports in {nb_path.name}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in imported_symbols:
+            fqname, obj = imported_symbols[node.func.id]
+            try:
+                sig = inspect.signature(obj)
+            except (TypeError, ValueError):
+                continue
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for kw in node.keywords:
+                if kw.arg is not None and not has_varkw:
+                    assert kw.arg in params, (
+                        f"{nb_path.name}: unknown keyword argument {kw.arg!r} in call to {fqname} "
+                        f"(valid parameters: {list(params)})"
+                    )
+
+
+def test_tier1_notebook_split_phase_execution_has_no_undefined_names():
+    """Verify Setup+Phase A and Setup+Phase B run cleanly in fresh Colab runtimes (no F821)."""
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(TIER1_NB_PATH)}
+
+    phase_a_code = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 5, 6, 7))
+    _assert_no_ruff_name_errors(phase_a_code, label="02_tier1 Setup + Phase A")
+
+    phase_b_full = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 9, 10, 11, 13, 15, 17, 19))
+    _assert_no_ruff_name_errors(phase_b_full, label="02_tier1 Setup + Phase B (full)")
+
+    # User skips optional B.3 probe cell (13) and runs B.4 directly
+    phase_b_skip_probe = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 9, 10, 11, 15, 17, 19))
+    _assert_no_ruff_name_errors(phase_b_skip_probe, label="02_tier1 Setup + Phase B (skip optional B.3)")
+
+    # User resumes directly at B.5 eval (17) from saved Drive checkpoint without re-running B.3/B.4
+    phase_b_resume_eval = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 9, 10, 11, 17, 19))
+    _assert_no_ruff_name_errors(phase_b_resume_eval, label="02_tier1 Setup + Phase B (resume B.5 eval)")
+
+
+def test_tier2_notebook_split_stage_execution_has_no_undefined_names():
+    """Verify resumable Tier 2 notebook stages run cleanly after Bootstrap even when earlier stages are skipped."""
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(TIER2_NB_PATH)}
+
+    # Skip Stage 1 Download (cell 6) when raw files are already cached on Drive
+    skip_download = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 8, 10, 12, 14))
+    _assert_no_ruff_name_errors(skip_download, label="03_tier2 Setup + Vocab + Stages 2-6 (skip Download)")
+
+    # Standalone L1000 stage (skip Download + Harmonize)
+    l1000_only = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 10))
+    _assert_no_ruff_name_errors(l1000_only, label="03_tier2 Setup + Vocab + Stage 3 L1000 only")
+
+    # Standalone Features stage
+    features_only = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 12))
+    _assert_no_ruff_name_errors(features_only, label="03_tier2 Setup + Stage 4 Features only")
+
+    # Standalone QC summary stage resuming from Drive JSON
+    summary_only = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 14))
+    _assert_no_ruff_name_errors(summary_only, label="03_tier2 Setup + Stage 6 Summary only")
