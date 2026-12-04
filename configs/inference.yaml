@@ -76,6 +76,7 @@ precisions:
     max_num_batched_tokens: 4096
     max_num_seqs: 16
     enforce_eager: true  # Required on 22 GiB L4: torch.compile peaks at ~5.67 GiB transient activations; set VLLM_ENFORCE_EAGER=0 on A100
+    cudagraph_only: false  # Opt-in (VLLM_CUDAGRAPH_ONLY=1): enforce_eager=False + CompilationConfig(mode=NONE, cudagraph_mode=FULL) for ~0.09 GiB CUDA graphs without torch.compile peak
     disable_cutedsl_warmup: true
     disable_v1_multiprocessing: true
     chunk_size: 5

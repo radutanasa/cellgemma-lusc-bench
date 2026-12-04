@@ -13,6 +13,17 @@ def test_datasets_yaml_complete():
     assert cfg["tier1"]["cell_line_id"] == "CVCL_1731"
     assert cfg["tier1"]["library_scale"] == 1543.0
     assert cfg["tier1"]["strip_row0_cls_marker"] is True
+    assert cfg["tier1"]["high_dose_plate_shard_ranges"] == {
+        "plate3": [3240, 3388],
+        "plate6": [446, 705],
+        "plate9": [1191, 1389],
+        "plate12": [1912, 2274],
+        "plate14": [2560, 2781],
+    }
+    assert cfg["tier1"]["tier1_selection"]["top_n_drugs"] == 100
+    assert cfg["tier1"]["tier1_selection"]["min_cells"] == 200
+    assert cfg["tier1"]["tier1_selection"]["min_ctrl_cells"] == 500
+    assert cfg["tier1"]["tier1_selection"]["min_split_half_r"] == 0.60
 
     studies = cfg["tier2"]["studies"]
     core_contrasts = [
@@ -48,6 +59,8 @@ def test_inference_yaml_sampling_contract():
         "unconditioned",
     }
     assert set(cfg["precisions"].keys()) == {"bf16", "int8", "nf4"}
+    assert cfg["precisions"]["bf16"]["enforce_eager"] is True
+    assert cfg["precisions"]["bf16"]["cudagraph_only"] is False
 
 
 def test_decoder_cv_yaml():

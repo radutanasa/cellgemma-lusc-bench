@@ -10,6 +10,8 @@ from cellgemma_lusc.inference.vllm_runner import (
     VLLMCellGemmaRunner,
     VLLMGenerationConfig,
     build_vllm_llm_kwargs,
+    build_vllm_sampling_params,
+    resolve_vllm_cudagraph_only,
 )
 
 
@@ -17,6 +19,8 @@ def _install_fake_vllm(
     monkeypatch,
     with_kernel_config: bool = True,
     cutedsl_kwarg: bool = True,
+    with_compilation_config: bool = False,
+    compilation_kwarg_error: bool = False,
     fail_init: bool = False,
 ):
     captured: dict = {"llm_kwargs": None, "destroyed_mp": False, "destroyed_dist": False}
@@ -37,6 +41,27 @@ def _install_fake_vllm(
                     pass
 
         fake_vllm_config.KernelConfig = _KernelConfig  # type: ignore[attr-defined]
+
+    if with_compilation_config:
+        class _CompilationMode:
+            NONE = "NONE"
+
+        class _CUDAGraphMode:
+            FULL = "FULL"
+
+        if compilation_kwarg_error:
+            class _CompilationConfig:
+                def __init__(self):
+                    pass
+        else:
+            class _CompilationConfig:  # type: ignore[no-redef]
+                def __init__(self, mode=None, cudagraph_mode=None):
+                    self.mode = mode
+                    self.cudagraph_mode = cudagraph_mode
+
+        fake_vllm_config.CompilationMode = _CompilationMode  # type: ignore[attr-defined]
+        fake_vllm_config.CUDAGraphMode = _CUDAGraphMode  # type: ignore[attr-defined]
+        fake_vllm_config.CompilationConfig = _CompilationConfig  # type: ignore[attr-defined]
 
     class _FakeTokenizer:
         bos_token_id = 2
@@ -135,3 +160,57 @@ def test_vllm_runner_cleans_up_on_init_failure(monkeypatch):
         VLLMCellGemmaRunner(VLLMGenerationConfig())
     assert captured["destroyed_mp"] is True
     assert captured["destroyed_dist"] is True
+
+
+def test_vllm_cudagraph_only_wires_compilation_config_and_disables_eager(monkeypatch):
+    _install_fake_vllm(monkeypatch, with_kernel_config=True, with_compilation_config=True)
+
+    # Default keeps enforce_eager=True and does not set compilation_config
+    default_kwargs = build_vllm_llm_kwargs(VLLMGenerationConfig())
+    assert default_kwargs["enforce_eager"] is True
+    assert "compilation_config" not in default_kwargs
+
+    # Opt-in cudagraph_only=True switches enforce_eager=False with NONE + FULL CUDA graphs
+    cg_kwargs = build_vllm_llm_kwargs(VLLMGenerationConfig(cudagraph_only=True))
+    assert cg_kwargs["enforce_eager"] is False
+    assert "compilation_config" in cg_kwargs
+    assert cg_kwargs["compilation_config"].mode == "NONE"
+    assert cg_kwargs["compilation_config"].cudagraph_mode == "FULL"
+
+
+def test_vllm_cudagraph_only_falls_back_safely_to_eager_when_unsupported(monkeypatch):
+    _install_fake_vllm(monkeypatch, with_compilation_config=False)
+    with pytest.warns(RuntimeWarning, match="falling back safely to enforce_eager=True"):
+        kwargs = build_vllm_llm_kwargs(
+            VLLMGenerationConfig(enforce_eager=False, cudagraph_only=True)
+        )
+    assert kwargs["enforce_eager"] is True
+    assert "compilation_config" not in kwargs
+
+    _install_fake_vllm(
+        monkeypatch, with_compilation_config=True, compilation_kwarg_error=True
+    )
+    with pytest.warns(RuntimeWarning, match="falling back safely to enforce_eager=True"):
+        kwargs2 = build_vllm_llm_kwargs(VLLMGenerationConfig(cudagraph_only=True))
+    assert kwargs2["enforce_eager"] is True
+    assert "compilation_config" not in kwargs2
+
+
+def test_resolve_vllm_cudagraph_only_env_and_sampling_params_unchanged(monkeypatch):
+    monkeypatch.delenv("VLLM_CUDAGRAPH_ONLY", raising=False)
+    assert resolve_vllm_cudagraph_only(default=False) is False
+    monkeypatch.setenv("VLLM_CUDAGRAPH_ONLY", "1")
+    assert resolve_vllm_cudagraph_only(default=False) is True
+    monkeypatch.setenv("VLLM_CUDAGRAPH_ONLY", "false")
+    assert resolve_vllm_cudagraph_only(default=True) is False
+
+    _install_fake_vllm(monkeypatch)
+    fake_tok = types.SimpleNamespace(
+        eos_token_id=1, convert_tokens_to_ids=lambda tok: 107 if tok == "<turn|>" else -1
+    )
+    sp = build_vllm_sampling_params(fake_tok, VLLMGenerationConfig())
+    assert sp.kwargs["temperature"] == 0.7
+    assert sp.kwargs["top_p"] == 1.0
+    assert sp.kwargs["top_k"] == -1
+    assert sp.kwargs["max_tokens"] == 8192
+    assert sp.kwargs["stop_token_ids"] == [1, 107]

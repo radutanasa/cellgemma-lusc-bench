@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import os
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -14,6 +15,22 @@ from cellgemma_lusc.inference.parser import detect_truncation
 from cellgemma_lusc.prompts.builder import wrap_gemma4_turn
 
 DEFAULT_MODEL_ID = "google/cellgemma-e4b"
+
+
+def resolve_vllm_cudagraph_only(
+    default: bool = False,
+    env_var: str = "VLLM_CUDAGRAPH_ONLY",
+) -> bool:
+    """Resolve opt-in `VLLM_CUDAGRAPH_ONLY` toggle from the environment (default False)."""
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return bool(default)
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
 
 
 @dataclass(frozen=True)
@@ -35,11 +52,47 @@ class VLLMGenerationConfig:
     # Default True for 22 GiB Colab L4: torch.compile peaks at ~5.67 GiB transient activations,
     # leaving 0 KV blocks on L4; set False (VLLM_ENFORCE_EAGER=0) on A100.
     enforce_eager: bool = True
+    # Opt-in (VLLM_CUDAGRAPH_ONLY=1): passes enforce_eager=False with
+    # CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL)
+    # when supported by vllm.config to capture ~0.09 GiB CUDA graphs without torch.compile's peak.
+    cudagraph_only: bool = False
     disable_cutedsl_warmup: bool = True
     disable_v1_multiprocessing: bool = True
     chunk_size: int = 5
     download_dir: str | None = "/content/hf_cache"
     seed: int = 42
+
+
+def _build_cudagraph_only_compilation_config() -> Any | None:
+    """Build `CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL)`.
+
+    Returns `None` cleanly when the installed `vllm.config` does not expose all three
+    symbols or rejects the keyword signature.
+    """
+    comp_cls = None
+    comp_mode_enum = None
+    cg_mode_enum = None
+    for mod_name in ("vllm.config", "vllm.config.compilation"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        comp_cls = comp_cls or getattr(mod, "CompilationConfig", None)
+        comp_mode_enum = comp_mode_enum or getattr(mod, "CompilationMode", None)
+        cg_mode_enum = cg_mode_enum or getattr(mod, "CUDAGraphMode", None)
+        if comp_cls is not None and comp_mode_enum is not None and cg_mode_enum is not None:
+            break
+
+    if comp_cls is None or comp_mode_enum is None or cg_mode_enum is None:
+        return None
+    mode_none = getattr(comp_mode_enum, "NONE", None)
+    cg_full = getattr(cg_mode_enum, "FULL", None)
+    if mode_none is None or cg_full is None:
+        return None
+    try:
+        return comp_cls(mode=mode_none, cudagraph_mode=cg_full)
+    except (TypeError, ValueError):
+        return None
 
 
 def _build_kernel_config(disable_cutedsl_warmup: bool) -> Any | None:
@@ -69,16 +122,35 @@ def _build_kernel_config(disable_cutedsl_warmup: bool) -> Any | None:
 
 def build_vllm_llm_kwargs(cfg: VLLMGenerationConfig) -> dict[str, Any]:
     """Assemble L4-safe kwargs for `vllm.LLM(...)`."""
+    enforce_eager = bool(cfg.enforce_eager)
+    compilation_cfg: Any | None = None
+
+    if cfg.cudagraph_only:
+        compilation_cfg = _build_cudagraph_only_compilation_config()
+        if compilation_cfg is not None:
+            enforce_eager = False
+        else:
+            warnings.warn(
+                "cudagraph_only=True requested, but installed vllm.config lacks "
+                "CompilationConfig(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL); "
+                "falling back safely to enforce_eager=True to avoid torch.compile OOM on L4.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            enforce_eager = True
+
     kwargs: dict[str, Any] = {
         "model": cfg.model_path or cfg.model_id,
         "dtype": cfg.dtype,
         "enable_prefix_caching": cfg.enable_prefix_caching,
         "gpu_memory_utilization": cfg.gpu_memory_utilization,
         "max_model_len": cfg.max_model_len,
-        "enforce_eager": cfg.enforce_eager,
+        "enforce_eager": enforce_eager,
         "download_dir": cfg.download_dir,
         "seed": cfg.seed,
     }
+    if compilation_cfg is not None:
+        kwargs["compilation_config"] = compilation_cfg
     if cfg.max_num_batched_tokens is not None:
         kwargs["max_num_batched_tokens"] = int(cfg.max_num_batched_tokens)
     if cfg.max_num_seqs is not None:

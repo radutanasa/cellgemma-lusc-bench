@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.stats import pearsonr, spearmanr
@@ -189,6 +189,65 @@ def replicate_consistency_zscore(
     }
 
 
+def compute_truncation_diagnostics(
+    repeat_pred_deltas: np.ndarray,
+    true_delta: np.ndarray,
+    generated_tokens: Sequence[int] | None = None,
+    is_truncated: Sequence[bool] | None = None,
+    max_new_tokens: int = 8192,
+) -> dict[str, Any]:
+    """Compute per-perturbation truncation & straggler diagnostics without altering primary metrics.
+
+    Excludes samples flagged as truncated (or with `generated_tokens >= max_new_tokens`) when
+    computing the secondary diagnostic `pearson_delta_no_trunc`. Returns `nan` for
+    `pearson_delta_no_trunc` if all repeats for the perturbation were truncated.
+    """
+    reps = np.asarray(repeat_pred_deltas, dtype=np.float64)
+    if reps.ndim != 2 or reps.shape[0] == 0:
+        raise ValueError(f"repeat_pred_deltas must have shape (M >= 1, G), got {reps.shape}.")
+    n_repeats = int(reps.shape[0])
+
+    tok_arr = (
+        np.asarray([int(t) for t in generated_tokens], dtype=np.int64)
+        if generated_tokens is not None and len(generated_tokens) > 0
+        else None
+    )
+    if tok_arr is not None and tok_arr.size != n_repeats:
+        raise ValueError(
+            f"generated_tokens length {tok_arr.size} does not match repeat count {n_repeats}."
+        )
+
+    if is_truncated is not None:
+        trunc_flags = [bool(flag) for flag in is_truncated]
+        if len(trunc_flags) != n_repeats:
+            raise ValueError(
+                f"is_truncated length {len(trunc_flags)} does not match repeat count {n_repeats}."
+            )
+    elif tok_arr is not None:
+        trunc_flags = [int(t) >= int(max_new_tokens) for t in tok_arr.tolist()]
+    else:
+        trunc_flags = [False] * n_repeats
+
+    n_truncated = int(sum(trunc_flags))
+    keep_indices = [idx for idx, flag in enumerate(trunc_flags) if not flag]
+    if keep_indices:
+        mean_no_trunc = np.mean(reps[keep_indices], axis=0)
+        r_no_trunc = pearson_delta(mean_no_trunc, true_delta)
+    else:
+        r_no_trunc = float("nan")
+
+    median_tokens = float(np.median(tok_arr)) if tok_arr is not None else float("nan")
+    max_tokens = int(np.max(tok_arr)) if tok_arr is not None else 0
+
+    return {
+        "n_repeats": n_repeats,
+        "n_truncated": n_truncated,
+        "median_output_tokens": median_tokens,
+        "max_output_tokens": max_tokens,
+        "pearson_delta_no_trunc": r_no_trunc,
+    }
+
+
 def evaluate_perturbation_predictions(
     names: Sequence[str],
     pred_deltas: np.ndarray,
@@ -196,14 +255,37 @@ def evaluate_perturbation_predictions(
     mean_shift_deltas: np.ndarray,
     top_k_deg: int = 50,
     split_half_r: Sequence[float] | np.ndarray | None = None,
+    repeat_pred_deltas: Sequence[np.ndarray] | None = None,
+    generated_tokens_per_item: Sequence[Sequence[int]] | None = None,
+    is_truncated_per_item: Sequence[Sequence[bool]] | None = None,
+    max_new_tokens: int = 8192,
+    include_zero_delta: bool = False,
 ) -> list[dict[str, Any]]:
-    """Evaluate a batch of perturbations against ground truth and the Mean-Shift baseline."""
+    """Evaluate a batch of perturbations against ground truth and the Mean-Shift baseline.
+
+    Primary `pearson_delta` always uses the full-repeat `pred_deltas`. When repeat-level
+    predictions or token/truncation logs are supplied, attaches per-drug `n_truncated`,
+    `median_output_tokens`, `max_output_tokens`, and secondary `pearson_delta_no_trunc`
+    diagnostics without altering `pearson_delta`.
+    """
     preds = np.asarray(pred_deltas, dtype=np.float64)
     trues = np.asarray(true_deltas, dtype=np.float64)
     means = np.asarray(mean_shift_deltas, dtype=np.float64)
-    if not (len(names) == preds.shape[0] == trues.shape[0] == means.shape[0]):
+    n_items = len(names)
+    if not (n_items == preds.shape[0] == trues.shape[0] == means.shape[0]):
         raise ValueError("Input lengths must match across names, pred, true, and mean_shift deltas.")
+    if repeat_pred_deltas is not None and len(repeat_pred_deltas) != n_items:
+        raise ValueError("repeat_pred_deltas length must match names.")
+    if generated_tokens_per_item is not None and len(generated_tokens_per_item) != n_items:
+        raise ValueError("generated_tokens_per_item length must match names.")
+    if is_truncated_per_item is not None and len(is_truncated_per_item) != n_items:
+        raise ValueError("is_truncated_per_item length must match names.")
+
     sh_arr = None if split_half_r is None else np.asarray(split_half_r, dtype=np.float64).ravel()
+    has_trunc_inputs = any(
+        x is not None
+        for x in (repeat_pred_deltas, generated_tokens_per_item, is_truncated_per_item)
+    )
 
     rows: list[dict[str, Any]] = []
     for idx, name in enumerate(names):
@@ -219,10 +301,144 @@ def evaluate_perturbation_predictions(
             f"top{top_k_deg}_de_spearman": de_spearman_lfc(preds[idx], trues[idx], k=top_k_deg),
             f"top{top_k_deg}_dir_match": directional_match(preds[idx], trues[idx], k=top_k_deg),
         }
+        if include_zero_delta:
+            r_zero = pearson_delta(np.zeros_like(trues[idx]), trues[idx])
+            row["zero_delta_pearson_delta"] = r_zero
+            row["beats_zero_delta"] = bool(r_model > r_zero)
         if sh_arr is not None and idx < sh_arr.size:
             row["split_half_r"] = float(sh_arr[idx])
+
+        if has_trunc_inputs:
+            gen_toks = (
+                None if generated_tokens_per_item is None else generated_tokens_per_item[idx]
+            )
+            trunc_flags = None if is_truncated_per_item is None else is_truncated_per_item[idx]
+            if repeat_pred_deltas is not None:
+                diag = compute_truncation_diagnostics(
+                    repeat_pred_deltas=repeat_pred_deltas[idx],
+                    true_delta=trues[idx],
+                    generated_tokens=gen_toks,
+                    is_truncated=trunc_flags,
+                    max_new_tokens=max_new_tokens,
+                )
+                row["n_truncated"] = diag["n_truncated"]
+                row["median_output_tokens"] = diag["median_output_tokens"]
+                row["max_output_tokens"] = diag["max_output_tokens"]
+                row["pearson_delta_no_trunc"] = diag["pearson_delta_no_trunc"]
+            else:
+                tok_list = [int(t) for t in gen_toks] if gen_toks is not None else []
+                if trunc_flags is not None:
+                    flags = [bool(f) for f in trunc_flags]
+                else:
+                    flags = [t >= int(max_new_tokens) for t in tok_list]
+                n_trunc = int(sum(flags))
+                row["n_truncated"] = n_trunc
+                row["median_output_tokens"] = (
+                    float(np.median(tok_list)) if tok_list else float("nan")
+                )
+                row["max_output_tokens"] = int(max(tok_list)) if tok_list else 0
+                row["pearson_delta_no_trunc"] = r_model if n_trunc == 0 else float("nan")
+
         rows.append(row)
     return rows
+
+
+def summarize_tier1_evaluation(
+    per_drug_rows: Sequence[Mapping[str, Any]],
+    latencies_s: Sequence[float] | None = None,
+    total_repeats: int | None = None,
+    top_k_deg: int = 50,
+) -> dict[str, Any]:
+    """Aggregate Tier 1 100-drug per-perturbation metrics into a structured summary dict."""
+    if not per_drug_rows:
+        raise ValueError("per_drug_rows must be non-empty.")
+
+    model_r = np.asarray([float(r["pearson_delta"]) for r in per_drug_rows], dtype=np.float64)
+    ms_r = np.asarray(
+        [float(r["mean_shift_pearson_delta"]) for r in per_drug_rows], dtype=np.float64
+    )
+    zero_r = np.asarray(
+        [float(r.get("zero_delta_pearson_delta", 0.0)) for r in per_drug_rows], dtype=np.float64
+    )
+
+    wins_ms, total, win_frac_ms = win_rate(model_r, ms_r)
+    wins_zero, _, win_frac_zero = win_rate(model_r, zero_r)
+
+    no_trunc_vals = np.asarray(
+        [float(r["pearson_delta_no_trunc"]) for r in per_drug_rows if "pearson_delta_no_trunc" in r],
+        dtype=np.float64,
+    )
+    finite_no_trunc = no_trunc_vals[np.isfinite(no_trunc_vals)]
+
+    sh_vals = np.asarray(
+        [float(r["split_half_r"]) for r in per_drug_rows if "split_half_r" in r],
+        dtype=np.float64,
+    )
+    finite_sh = sh_vals[np.isfinite(sh_vals)]
+
+    n_trunc_list = [int(r["n_truncated"]) for r in per_drug_rows if "n_truncated" in r]
+    med_tok_list = [
+        float(r["median_output_tokens"])
+        for r in per_drug_rows
+        if "median_output_tokens" in r and np.isfinite(float(r["median_output_tokens"]))
+    ]
+    max_tok_list = [int(r["max_output_tokens"]) for r in per_drug_rows if "max_output_tokens" in r]
+
+    mean_model_r = float(np.mean(model_r))
+    mean_ms_r = float(np.mean(ms_r))
+    mean_sh = float(np.mean(finite_sh)) if finite_sh.size > 0 else None
+    mean_no_trunc = float(np.mean(finite_no_trunc)) if finite_no_trunc.size > 0 else None
+
+    deg_r2_key = f"top{top_k_deg}_deg_r2"
+    deg_sp_key = f"top{top_k_deg}_de_spearman"
+    deg_dir_key = f"top{top_k_deg}_dir_match"
+
+    summary: dict[str, Any] = {
+        "n_drugs": total,
+        "cellgemma_mean_pearson_delta": mean_model_r,
+        "cellgemma_median_pearson_delta": float(np.median(model_r)),
+        "mean_shift_mean_pearson_delta": mean_ms_r,
+        "mean_shift_median_pearson_delta": float(np.median(ms_r)),
+        "zero_delta_mean_pearson_delta": float(np.mean(zero_r)),
+        "lift_ratio_vs_mean_shift": float(mean_model_r / mean_ms_r) if mean_ms_r != 0.0 else None,
+        "mean_delta_over_mean_shift": float(mean_model_r - mean_ms_r),
+        "wins_vs_mean_shift": wins_ms,
+        "win_rate_vs_mean_shift": win_frac_ms,
+        "wins_vs_zero_delta": wins_zero,
+        "win_rate_vs_zero_delta": win_frac_zero,
+        "mean_split_half_r": mean_sh,
+        "normalized_recovery_vs_split_half": (
+            float(mean_model_r / mean_sh) if mean_sh is not None and mean_sh > 0.0 else None
+        ),
+        f"mean_{deg_r2_key}": float(np.mean([float(r[deg_r2_key]) for r in per_drug_rows]))
+        if deg_r2_key in per_drug_rows[0]
+        else None,
+        f"mean_{deg_sp_key}": float(np.mean([float(r[deg_sp_key]) for r in per_drug_rows]))
+        if deg_sp_key in per_drug_rows[0]
+        else None,
+        f"mean_{deg_dir_key}": float(np.mean([float(r[deg_dir_key]) for r in per_drug_rows]))
+        if deg_dir_key in per_drug_rows[0]
+        else None,
+        "truncation_diagnostics": {
+            "total_truncated_samples": int(sum(n_trunc_list)) if n_trunc_list else 0,
+            "total_repeats": int(total_repeats) if total_repeats is not None else None,
+            "drugs_with_any_truncation": int(sum(1 for c in n_trunc_list if c > 0)),
+            "drugs_with_valid_no_trunc": int(finite_no_trunc.size),
+            "mean_pearson_delta_no_trunc": mean_no_trunc,
+            "delta_no_trunc_minus_primary": (
+                float(mean_no_trunc - mean_model_r) if mean_no_trunc is not None else None
+            ),
+            "median_of_drug_median_tokens": (
+                float(np.median(med_tok_list)) if med_tok_list else None
+            ),
+            "max_output_tokens": int(max(max_tok_list)) if max_tok_list else 0,
+        },
+    }
+    if latencies_s is not None and len(latencies_s) > 0:
+        lat_arr = np.asarray(latencies_s, dtype=np.float64)
+        summary["mean_latency_s"] = float(np.mean(lat_arr))
+        summary["median_latency_s"] = float(np.median(lat_arr))
+    return summary
 
 
 def evaluate_gate1(

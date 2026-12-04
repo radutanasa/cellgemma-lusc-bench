@@ -26,6 +26,21 @@ tier1:
   week1_smoke_top_n_drugs: 20
   full_tier1_top_n_drugs: 100
   pretrained_decoder: "tahoe"
+  # Live-verified exact [start, end) shard index ranges in tahoebio/Tahoe-100M (3,388 shards total)
+  # covering all 5 high-dose (5.0 uM) plates (1,188 shards, 367 unique non-DMSO drugs).
+  high_dose_plate_shard_ranges:
+    plate3: [3240, 3388]
+    plate6: [446, 705]
+    plate9: [1191, 1389]
+    plate12: [1912, 2274]
+    plate14: [2560, 2781]
+  tier1_selection:
+    top_n_drugs: 100
+    min_cells: 200
+    min_ctrl_cells: 500
+    min_split_half_r: 0.60
+    manifest_filename: "tier1_sw900_manifest.csv"
+    bundle_filename: "tier1_sw900_active_top100.npz"
   notes: "Calu-1 appears in Tahoe metadata table only (0 cells in expression_data). NCI-H596 is adenosquamous."
 
 tier2:
