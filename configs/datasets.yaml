@@ -44,21 +44,43 @@ tier1:
   notes: "Calu-1 appears in Tahoe metadata table only (0 cells in expression_data). NCI-H596 is adenosquamous."
 
 tier2:
-  description: "Unseen LUSC cell-line perturbation benchmark across 7 unseen bona fide LUSC lines"
-  # 19 core in-vitro contrasts across the 12 core GEO studies + 3 xenograft contrasts (GSE292426)
-  # + 2 Oct-Nov 2026 Calu-1 chemical contrasts (GSE352065, GSE354488)
+  description: "Audited unseen LUSC cell-line perturbation benchmark across 18 GEO studies (36 verified contrasts: 34 in-plan + 2 bonus unseen LUSC; 23 DESeq2-ready)"
+  ncbi_grch38_annotation_url: "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/annot/Human.GRCh38.p13.annot.tsv.gz"
+  download_user_agent: "cellgemma-lusc-bench/0.1 (non-browser; NCBI-FTP)"
+  gate2_qc:
+    min_degs: 50
+    fdr_threshold: 0.05
+    min_abs_lfc: 0.5
+    min_gene_coverage: 0.50  # GSE292426 H1703 files are pre-filtered to 12,935 expressed genes (~65% of 19,720)
+    min_replicates_per_arm: 2
+  verified_summary:
+    total_studies: 18
+    total_contrasts: 36
+    in_plan_contrasts: 34
+    bonus_unseen_lusc_contrasts: 2
+    deseq2_ready_contrasts: 23
   studies:
     - accession: "GSE192870"
       release_date: "2023-12"
       post_jan2025_cutoff: false
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["NCI-H520"]
+      ncbi_grch38_raw_counts_url: "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE192nnn/GSE192870_raw_counts_GRCh38.p13_NCBI.tsv.gz"
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE192nnn/GSE192870/suppl/GSE192870_Gene_expression.txt.gz"
       format: "tsv.gz"
-      count_type: "raw_counts_tpm_fpkm"
+      gene_id_type: "ensembl_no_version+hgnc_symbol"
+      count_type: "raw_integer_counts+tpm+fpkm"
+      preferred_source: "ncbi_grch38_raw_counts_or_suppl"
+      sample_map:
+        control: ["Count (A1)", "Count (A2)", "Count (A3)"]
+        blu9931: ["Count (B1)", "Count (B2)", "Count (B3)"]
+        palbociclib: ["Count (C1)", "Count (C2)", "Count (C3)"]
+        blu9931_palbociclib: ["Count (D1)", "Count (D2)", "Count (D3)"]
       overlap_status: "unseen_cell_line"
+      notes: "Verified A1-D3 mapping against NCBI GRCh38 raw counts (Pearson r=0.976-0.977): A1-A3=Control, B1-B3=BLU9931, C1-C3=Palbociclib, D1-D3=Combo."
       contrasts:
         - id: "GSE192870_H520_palbociclib"
           cell_line: "NCI-H520"
@@ -68,6 +90,15 @@ tier2:
           duration_h: 72
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["Count (A1)", "Count (A2)", "Count (A3)"]
+          treated_columns: ["Count (C1)", "Count (C2)", "Count (C3)"]
+          control_gsms: ["GSM5767792", "GSM5767793", "GSM5767794"]
+          treated_gsms: ["GSM5767798", "GSM5767799", "GSM5767800"]
+          ready_for_deseq2: true
+          preferred_source: "ncbi_grch38_raw_counts_or_suppl"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: true
         - id: "GSE192870_H520_blu9931"
           cell_line: "NCI-H520"
@@ -77,6 +108,15 @@ tier2:
           duration_h: 72
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["Count (A1)", "Count (A2)", "Count (A3)"]
+          treated_columns: ["Count (B1)", "Count (B2)", "Count (B3)"]
+          control_gsms: ["GSM5767792", "GSM5767793", "GSM5767794"]
+          treated_gsms: ["GSM5767795", "GSM5767796", "GSM5767797"]
+          ready_for_deseq2: true
+          preferred_source: "ncbi_grch38_raw_counts_or_suppl"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
         - id: "GSE192870_H520_blu9931_palbociclib"
           cell_line: "NCI-H520"
@@ -86,46 +126,85 @@ tier2:
           duration_h: 72
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["Count (A1)", "Count (A2)", "Count (A3)"]
+          treated_columns: ["Count (D1)", "Count (D2)", "Count (D3)"]
+          control_gsms: ["GSM5767792", "GSM5767793", "GSM5767794"]
+          treated_gsms: ["GSM5767801", "GSM5767802", "GSM5767803"]
+          ready_for_deseq2: true
+          preferred_source: "ncbi_grch38_raw_counts_or_suppl"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
 
     - accession: "GSE227899"
       release_date: "2023-08"
       post_jan2025_cutoff: false
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["NCI-H520"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE227nnn/GSE227899/suppl/GSE227899_read_counts.txt.gz"
-      format: "txt.gz"
-      count_type: "raw_counts"
+      format: "tsv.gz"
+      gene_id_type: "hgnc_symbol"
+      count_type: "raw_integer_counts"
+      preferred_source: "suppl_raw_counts"
       overlap_status: "unseen_cell_line_and_drug"
+      notes: "Restrict strictly to 9 H520 samples (GSM7110486-GSM7110494), excluding SBC5 (SCLC) and COH2. Balanced batch covariate (rep1/2=batch1, rep3=batch2)."
       contrasts:
         - id: "GSE227899_H520_carfilzomib"
           cell_line: "NCI-H520"
           perturbation_type: "drug"
           perturbation: "Carfilzomib"
+          dose: "IC50"
+          duration_h: 6
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["H520.Cntrl1", "H520.Cntrl2", "H520.Cntrl3"]
+          treated_columns: ["H520.CFZ1", "H520.CFZ2", "H520.CFZ3"]
+          control_gsms: ["GSM7110486", "GSM7110487", "GSM7110488"]
+          treated_gsms: ["GSM7110492", "GSM7110493", "GSM7110494"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
         - id: "GSE227899_H520_actinomycin_d"
           cell_line: "NCI-H520"
           perturbation_type: "drug"
           perturbation: "Actinomycin D"
+          dose: "IC50"
+          duration_h: 6
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["H520.Cntrl1", "H520.Cntrl2", "H520.Cntrl3"]
+          treated_columns: ["H520.Act1", "H520.Act2", "H520.Act3"]
+          control_gsms: ["GSM7110486", "GSM7110487", "GSM7110488"]
+          treated_gsms: ["GSM7110489", "GSM7110490", "GSM7110491"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
 
     - accession: "GSE289045"
       release_date: "2026-03"
       post_jan2025_cutoff: true
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["NCI-H520"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE289nnn/GSE289045/suppl/GSE289045_RAW.tar"
-      format: "tar_rsem"
-      count_type: "rsem_expected_counts_tpm"
+      format: "tar_of_rsem_genes_results_gz"
+      gene_id_type: "ensembl_no_version"
+      count_type: "rsem_expected_count_float+tpm+fpkm"
+      preferred_source: "suppl_rsem_expected_count_rounded"
       overlap_status: "unseen_cell_line_and_drug"
+      notes: "Round float RSEM expected_count to integers before DESeq2."
       contrasts:
         - id: "GSE289045_H520_cisplatin"
           cell_line: "NCI-H520"
@@ -135,78 +214,142 @@ tier2:
           duration_h: 48
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["GSM8782593_H520_PBS_rep1", "GSM8782594_H520_PBS_rep2", "GSM8782595_H520_PBS_rep3"]
+          treated_columns: ["GSM8782596_H520_CDDP_rep1", "GSM8782597_H520_CDDP_rep2", "GSM8782598_H520_CDDP_rep3"]
+          control_gsms: ["GSM8782593", "GSM8782594", "GSM8782595"]
+          treated_gsms: ["GSM8782596", "GSM8782597", "GSM8782598"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_rsem_expected_count_rounded"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
 
     - accession: "GSE302469"
       release_date: "2026-02"
       post_jan2025_cutoff: true
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["NCI-H1703"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE302nnn/GSE302469/suppl/GSE302469_H1703_SAHA_expression.txt.gz"
       format: "tsv.gz"
-      count_type: "raw_counts_fpkm"
+      gene_id_type: "ensembl_no_version+hgnc_symbol"
+      count_type: "raw_integer_counts+fpkm"
+      preferred_source: "suppl_raw_counts"
       overlap_status: "unseen_cell_line_and_drug"
+      notes: "Use only GSE302469_H1703_SAHA_expression.txt.gz (10 uM SAHA, 24 h); excludes non-LUSC NCI-H1299."
       contrasts:
         - id: "GSE302469_H1703_vorinostat"
           cell_line: "NCI-H1703"
           perturbation_type: "drug"
           perturbation: "Vorinostat"
           aliases: ["SAHA"]
+          concentration_um: 10.0
+          duration_h: 24
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["H1703-NC-1_count", "H1703-NC-2_count", "H1703-NC-3_count"]
+          treated_columns: ["H1703-SAHA-1_count", "H1703-SAHA-2_count", "H1703-SAHA-3_count"]
+          control_gsms: ["GSM9104591", "GSM9104592", "GSM9104593"]
+          treated_gsms: ["GSM9104594", "GSM9104595", "GSM9104596"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
 
     - accession: "GSE279133"
       release_date: "2025-04"
       post_jan2025_cutoff: true
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["NCI-H1703"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE279nnn/GSE279133/suppl/GSE279133_raw_count_RNAseq_invitro_1d_tx.xls.gz"
-      format: "xls_tsv.gz"
-      count_type: "raw_counts"
+      format: "binary_ole2_biff8_xls.gz"
+      sheet_name: "invitro_1dtx_count_file"
+      gene_id_type: "ensembl_with_version"
+      count_type: "raw_integer_counts"
+      preferred_source: "suppl_xls_raw_counts"
+      column_quirks:
+        combo_rep2_literal_name: "H1703_ Combo_rep2"
       overlap_status: "unseen_cell_line_and_drug"
+      notes: "Binary OLE2 BIFF8 .xls.gz (requires xlrd, sheet invitro_1dtx_count_file). Literal column typo 'H1703_ Combo_rep2' for combo rep 2. Verified doses: MYCi975 5 uM, TMP195 25 uM, 24 h."
       contrasts:
         - id: "GSE279133_H1703_myci975"
           cell_line: "NCI-H1703"
           perturbation_type: "drug"
           perturbation: "MYCi975"
+          concentration_um: 5.0
           duration_h: 24
           n_ctrl: 4
           n_pert: 4
+          control_columns: ["H1703_Veh_1", "H1703_Veh_2", "H1703_Veh_3", "H1703_Veh_4"]
+          treated_columns: ["H1703_MYCi_1", "H1703_MYCi_2", "H1703_MYCi_3", "H1703_MYCi_4"]
+          control_gsms: ["GSM8561939", "GSM8561954", "GSM8561967", "GSM8561992"]
+          treated_gsms: ["GSM8561940", "GSM8561955", "GSM8561968", "GSM8561993"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_xls_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
         - id: "GSE279133_H1703_tmp195"
           cell_line: "NCI-H1703"
           perturbation_type: "drug"
           perturbation: "TMP195"
+          concentration_um: 25.0
           duration_h: 24
           n_ctrl: 4
           n_pert: 4
+          control_columns: ["H1703_Veh_1", "H1703_Veh_2", "H1703_Veh_3", "H1703_Veh_4"]
+          treated_columns: ["H1703_TMP_1", "H1703_TMP_2", "H1703_TMP_3", "H1703_TMP_4"]
+          control_gsms: ["GSM8561939", "GSM8561954", "GSM8561967", "GSM8561992"]
+          treated_gsms: ["GSM8561941", "GSM8561956", "GSM8561969", "GSM8561994"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_xls_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
         - id: "GSE279133_H1703_myci975_tmp195"
           cell_line: "NCI-H1703"
           perturbation_type: "drug_combo"
           perturbation: ["MYCi975", "TMP195"]
+          concentration_um: [5.0, 25.0]
           duration_h: 24
           n_ctrl: 4
           n_pert: 4
+          control_columns: ["H1703_Veh_1", "H1703_Veh_2", "H1703_Veh_3", "H1703_Veh_4"]
+          treated_columns: ["H1703_Combo_1", "H1703_ Combo_rep2", "H1703_Combo_3", "H1703_Combo_4"]
+          control_gsms: ["GSM8561939", "GSM8561954", "GSM8561967", "GSM8561992"]
+          treated_gsms: ["GSM8561942", "GSM8561975", "GSM8561970", "GSM8561995"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_xls_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
 
     - accession: "GSE247512"
       release_date: "2024-11"
       post_jan2025_cutoff: false
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["Calu-1"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE247nnn/GSE247512/suppl/GSE247512_gene_count.csv.gz"
       format: "csv.gz"
-      count_type: "raw_counts"
+      gene_id_type: "mixed_ensembl_no_version_and_pipe_hgnc"
+      count_type: "raw_integer_counts"
+      preferred_source: "suppl_csv_raw_counts"
       overlap_status: "unseen_cell_line"
-      notes: "Calu-1 verified 0 cells in Tahoe-100M expression_data; Trametinib seen in Tahoe."
+      notes: "Calu-1 verified 0 cells in Tahoe-100M expression_data; restrict to 12 Calu-1 GSMs (GSM7890979-GSM7890990). Mixed Ensembl / Ensembl|HGNC gene_id rows."
       contrasts:
         - id: "GSE247512_Calu1_trametinib_d2"
           cell_line: "Calu-1"
@@ -216,19 +359,69 @@ tier2:
           duration_h: 48
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["Calu1_control_1_FRAS230076186-1r", "Calu1_control_2_FRAS230076187-1r", "Calu1_control_3_FRAS230076188-1r"]
+          treated_columns: ["Calu1_Tra_2D_1_FRAS230073871-2r", "Calu1_Tra_2D_2_FRAS230073872-2r", "Calu1_Tra_2D_3_FRAS230073873-2r"]
+          control_gsms: ["GSM7890979", "GSM7890980", "GSM7890981"]
+          treated_gsms: ["GSM7890982", "GSM7890983", "GSM7890984"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_csv_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
+          drug_seen_in_tahoe: true
+        - id: "GSE247512_Calu1_trametinib_d5"
+          cell_line: "Calu-1"
+          perturbation_type: "drug"
+          perturbation: "Trametinib"
+          concentration_um: 0.01
+          duration_h: 120
+          n_ctrl: 3
+          n_pert: 3
+          control_columns: ["Calu1_control_1_FRAS230076186-1r", "Calu1_control_2_FRAS230076187-1r", "Calu1_control_3_FRAS230076188-1r"]
+          treated_columns: ["Calu1_Tra_5D_1_FRAS230073874-2r", "Calu1_Tra_5D_2_FRAS230073875-2r", "Calu1_Tra_5D_3_FRAS230073876-2r"]
+          control_gsms: ["GSM7890979", "GSM7890980", "GSM7890981"]
+          treated_gsms: ["GSM7890985", "GSM7890986", "GSM7890987"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_csv_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: false
+          drug_seen_in_tahoe: true
+        - id: "GSE247512_Calu1_trametinib_d10"
+          cell_line: "Calu-1"
+          perturbation_type: "drug"
+          perturbation: "Trametinib"
+          concentration_um: 0.01
+          duration_h: 240
+          n_ctrl: 3
+          n_pert: 3
+          control_columns: ["Calu1_control_1_FRAS230076186-1r", "Calu1_control_2_FRAS230076187-1r", "Calu1_control_3_FRAS230076188-1r"]
+          treated_columns: ["Calu1_Tra_10D_1_FRAS230073877-2r", "Calu1_Tra_10D_2_FRAS230073878-2r", "Calu1_Tra_10D_3_FRAS230073879-2r"]
+          control_gsms: ["GSM7890979", "GSM7890980", "GSM7890981"]
+          treated_gsms: ["GSM7890988", "GSM7890989", "GSM7890990"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_csv_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: false
           drug_seen_in_tahoe: true
 
     - accession: "GSE354489"
       release_date: "2026-11"
       post_jan2025_cutoff: true
       stratum: "core_in_vitro"
+      assay_type: "bulk_3prime_rna_seq"
       modality: "genetic_kd"
       cell_lines: ["SK-MES-1"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE354nnn/GSE354489/suppl/GSE354489_SKMES1-expression-matrix.tsv.gz"
+      author_de_url: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE354nnn/GSE354489/suppl/GSE354489_SKMES1_NFE2L2_siRNA_vs_control.tsv.gz"
       format: "tsv.gz"
-      count_type: "raw_counts_cpm"
+      gene_id_type: "ensembl_no_version+hgnc_symbol"
+      count_type: "fractional_expected_counts+cpm"
+      preferred_source: "suppl_expected_counts_rounded_plus_author_edger_check"
       overlap_status: "unseen_cell_line"
+      notes: "Plasmidsaurus 3-prime RNA-seq (flagged bulk_3prime_rna_seq). Round fractional expected counts before DESeq2."
       contrasts:
         - id: "GSE354489_SKMES1_NFE2L2_sirna"
           cell_line: "SK-MES-1"
@@ -236,19 +429,34 @@ tier2:
           perturbation: "NFE2L2"
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["SKMES1-control-siRNA-rep1_count", "SKMES1-control-siRNA-rep2_count", "SKMES1-control-siRNA-rep3_count"]
+          treated_columns: ["SKMES1-NFE2L2-siRNA-rep1_count", "SKMES1-NFE2L2-siRNA-rep2_count", "SKMES1-NFE2L2-siRNA-rep3_count"]
+          control_gsms: ["GSM10196280", "GSM10196282", "GSM10196284"]
+          treated_gsms: ["GSM10196281", "GSM10196283", "GSM10196285"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_expected_counts_rounded_plus_author_edger_check"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           kg_symbol_verified: true
 
     - accession: "GSE237935"
       release_date: "2024-06"
       post_jan2025_cutoff: false
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "genetic_kd"
       cell_lines: ["NCI-H520"]
+      ncbi_grch38_raw_counts_url: "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE237nnn/GSE237935_raw_counts_GRCh38.p13_NCBI.tsv.gz"
       download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE237nnn/GSE237935_raw_counts_GRCh38.p13_NCBI.tsv.gz"
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE237nnn/GSE237935/suppl/GSE237935_pool.rsem.tpm.tsv.gz"
       format: "tsv.gz"
-      count_type: "rsem_tpm"
+      gene_id_type: "entrez_gene_id"
+      count_type: "raw_integer_counts"
+      preferred_source: "ncbi_grch38_raw_counts"
       overlap_status: "unseen_cell_line"
+      notes: "Use NCBI GRCh38 raw integer counts as primary (all 6 GSMs, ready_for_deseq2=true); author suppl is RSEM TPM only."
       contrasts:
         - id: "GSE237935_H520_GOLIM4_sirna"
           cell_line: "NCI-H520"
@@ -256,19 +464,32 @@ tier2:
           perturbation: "GOLIM4"
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["GSM7656646", "GSM7656647", "GSM7656648"]
+          treated_columns: ["GSM7656649", "GSM7656650", "GSM7656651"]
+          control_gsms: ["GSM7656646", "GSM7656647", "GSM7656648"]
+          treated_gsms: ["GSM7656649", "GSM7656650", "GSM7656651"]
+          ready_for_deseq2: true
+          preferred_source: "ncbi_grch38_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           kg_symbol_verified: true
 
     - accession: "GSE307172"
       release_date: "2025-10"
       post_jan2025_cutoff: true
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "genetic_kd"
       cell_lines: ["NCI-H1703"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE307nnn/GSE307172/suppl/GSE307172_counts_anno.csv.gz"
       format: "csv.gz"
-      count_type: "raw_counts"
+      gene_id_type: "hgnc_symbol+entrez_id"
+      count_type: "raw_integer_counts"
+      preferred_source: "suppl_csv_raw_counts"
       overlap_status: "unseen_cell_line"
+      notes: "Quoted comma-separated GO annotations require pandas/csv.reader parsing; series title typo 'HCI-H1703' confirmed NCI-H1703."
       contrasts:
         - id: "GSE307172_H1703_PPM1G_shrna"
           cell_line: "NCI-H1703"
@@ -276,21 +497,34 @@ tier2:
           perturbation: "PPM1G"
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["Con-1", "Con-2", "Con-3"]
+          treated_columns: ["Sh-1", "Sh-2", "Sh-3"]
+          control_gsms: ["GSM9217666", "GSM9217667", "GSM9217668"]
+          treated_gsms: ["GSM9217669", "GSM9217670", "GSM9217671"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_csv_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           kg_symbol_verified: true
 
     - accession: "GSE221430"
       release_date: "2022-12"
       post_jan2025_cutoff: false
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "genetic_ko"
-      cell_lines: ["HCC-15"]
+      cell_lines: ["HCC-15", "HCC-95"]
       download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE221nnn/GSE221430/suppl/GSE221430_BIRC6_rep_collapsed_logCPM.txt.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE221nnn/GSE221430/suppl/GSE221430_BIRC6_DE_sgCh2-2_vs_sgBIRC6.txt.gz"
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE221nnn/GSE221430/suppl/GSE221430_BIRC6_RNAseq.rsem_transcripts_tpm.txt.gz"
-        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE221nnn/GSE221430/suppl/GSE221430_BIRC6_RNAseq_rep_collapsed_logCPM.txt.gz"
-      format: "txt.gz"
-      count_type: "rsem_tpm_logcpm"
+      format: "tsv.gz"
+      gene_id_type: "ensembl_with_version_transcript_and_gene"
+      count_type: "limma_de+rep_collapsed_logcpm+rsem_transcript_tpm"
+      preferred_source: "suppl_limma_de_plus_lane_averaged_gene_tpm"
       overlap_status: "unseen_in_crispr_training"
-      notes: "HCC15 is present in L1000 chemical screen; disclosed explicitly."
+      notes: "Fixed filename GSE221430_BIRC6_rep_collapsed_logCPM.txt.gz (no '_RNAseq'). HCC-15 is BIRC6-nondependent (2 DEGs); bonus unseen LUSC HCC-95 (CVCL_5137) has 102 DEGs."
       contrasts:
         - id: "GSE221430_HCC15_BIRC6_crispr_ko"
           cell_line: "HCC-15"
@@ -298,19 +532,48 @@ tier2:
           perturbation: "BIRC6"
           n_ctrl: 2
           n_pert: 4
+          control_columns: ["HCC15_sgCh2_2"]
+          treated_columns: ["HCC15_sgBIRC6-1", "HCC15_sgBIRC6-4"]
+          control_gsms: ["GSM6865906", "GSM6865907"]
+          treated_gsms: ["GSM6865908", "GSM6865909", "GSM6865910", "GSM6865911"]
+          ready_for_deseq2: false
+          preferred_source: "suppl_limma_de_plus_lane_averaged_gene_tpm"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
+          kg_symbol_verified: true
+        - id: "GSE221430_HCC95_BIRC6_crispr_ko"
+          cell_line: "HCC-95"
+          perturbation_type: "gene_knockdown"
+          perturbation: "BIRC6"
+          n_ctrl: 2
+          n_pert: 4
+          control_columns: ["HCC95_sgCh2_2"]
+          treated_columns: ["HCC95_sgBIRC6-1", "HCC95_sgBIRC6-4"]
+          control_gsms: ["GSM6865888", "GSM6865889"]
+          treated_gsms: ["GSM6865890", "GSM6865891", "GSM6865892", "GSM6865893"]
+          ready_for_deseq2: false
+          preferred_source: "suppl_limma_de_plus_lane_averaged_gene_tpm"
+          in_original_plan: false
+          bonus_unseen_lusc: true
+          primary_timepoint: true
           kg_symbol_verified: true
 
     - accession: "GSE283955"
       release_date: "2025-03"
       post_jan2025_cutoff: true
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "genetic_oe"
       cell_lines: ["NCI-H1703", "NCI-H2170"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE283nnn/GSE283955/suppl/GSE283955_RAW.tar"
-      format: "tar_salmon"
-      count_type: "salmon_tpm_numreads"
+      format: "tar_of_salmon_quant_sf_gz"
+      gene_id_type: "pipe_gencode_enst_ensg_symbol_biotype"
+      count_type: "salmon_numreads_float+tpm"
+      preferred_source: "suppl_salmon_numreads_summed_rounded"
       overlap_status: "unseen_cell_line"
+      notes: "12 Salmon quant.sf.gz files; sum transcript NumReads by pipe-delimited GENCODE field[5] HGNC symbol (fallback field[1] ENSG) and round before DESeq2."
       contrasts:
         - id: "GSE283955_H1703_CREB3L1_oe"
           cell_line: "NCI-H1703"
@@ -318,6 +581,15 @@ tier2:
           perturbation: "CREB3L1"
           n_ctrl: 2
           n_pert: 4
+          control_columns: ["GSM8674840", "GSM8674841"]
+          treated_columns: ["GSM8674842", "GSM8674843", "GSM8674844", "GSM8674845"]
+          control_gsms: ["GSM8674840", "GSM8674841"]
+          treated_gsms: ["GSM8674842", "GSM8674843", "GSM8674844", "GSM8674845"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_salmon_numreads_summed_rounded"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           kg_symbol_verified: true
         - id: "GSE283955_H2170_CREB3L1_oe"
           cell_line: "NCI-H2170"
@@ -325,19 +597,35 @@ tier2:
           perturbation: "CREB3L1"
           n_ctrl: 2
           n_pert: 4
+          control_columns: ["GSM8674846", "GSM8674847"]
+          treated_columns: ["GSM8674848", "GSM8674849", "GSM8674850", "GSM8674851"]
+          control_gsms: ["GSM8674846", "GSM8674847"]
+          treated_gsms: ["GSM8674848", "GSM8674849", "GSM8674850", "GSM8674851"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_salmon_numreads_summed_rounded"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           kg_symbol_verified: true
 
     - accession: "GSE180712"
       release_date: "2021-07"
       post_jan2025_cutoff: false
       stratum: "core_in_vitro"
+      assay_type: "bulk_rna_seq"
       modality: "genetic_oe"
-      cell_lines: ["LK-2"]
+      cell_lines: ["LK-2", "RERF-LC-AI"]
+      ncbi_grch38_raw_counts_url: "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE180nnn/GSE180712_raw_counts_GRCh38.p13_NCBI.tsv.gz"
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE180nnn/GSE180712/suppl/GSE180712_ReadCount_gene_LK2.txt.gz"
-      format: "txt.gz"
-      count_type: "raw_counts"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE180nnn/GSE180712_raw_counts_GRCh38.p13_NCBI.tsv.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE180nnn/GSE180712/suppl/GSE180712_ReadCount_gene_RERF-LC-AI.txt.gz"
+      format: "tsv.gz"
+      gene_id_type: "entrez_id+hgnc_symbol"
+      count_type: "raw_integer_counts+normalized_totalcounts+tmm"
+      preferred_source: "suppl_lk2_mapped_reads"
       overlap_status: "unseen_cell_line"
+      notes: "LK-2 uses GSE180712_ReadCount_gene_LK2.txt.gz Mapped_Reads; bonus unseen LUSC RERF-LC-AI (CVCL_1654) uses NCBI GRCh38 raw counts (or companion suppl)."
       contrasts:
         - id: "GSE180712_LK2_SERPINB5_oe"
           cell_line: "LK-2"
@@ -345,81 +633,171 @@ tier2:
           perturbation: "SERPINB5"
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["LK2-control_1_Mapped_Reads", "LK2-control_2_Mapped_Reads", "LK2-control_3_Mapped_Reads"]
+          treated_columns: ["LK2-maspin_1_Mapped_Reads", "LK2-maspin_2_Mapped_Reads", "LK2-maspin_3_Mapped_Reads"]
+          control_gsms: ["GSM8127636", "GSM8127637", "GSM8127638"]
+          treated_gsms: ["GSM8127639", "GSM8127640", "GSM8127641"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_lk2_mapped_reads"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
+          kg_symbol_verified: true
+        - id: "GSE180712_RERFLCAI_SERPINB5_oe"
+          cell_line: "RERF-LC-AI"
+          perturbation_type: "gene_activation"
+          perturbation: "SERPINB5"
+          n_ctrl: 3
+          n_pert: 3
+          control_columns: ["GSM5468782", "GSM5468783", "GSM5468784"]
+          treated_columns: ["GSM5468785", "GSM5468786", "GSM5468787"]
+          control_gsms: ["GSM5468782", "GSM5468783", "GSM5468784"]
+          treated_gsms: ["GSM5468785", "GSM5468786", "GSM5468787"]
+          ready_for_deseq2: true
+          preferred_source: "ncbi_grch38_raw_counts_or_suppl"
+          in_original_plan: false
+          bonus_unseen_lusc: true
+          primary_timepoint: true
           kg_symbol_verified: true
 
     - accession: "GSE150300"
       release_date: "2020-05"
       post_jan2025_cutoff: false
       stratum: "core_in_vitro_exploratory_n1"
+      assay_type: "bulk_rna_seq"
       modality: "cytokine"
       cell_lines: ["NCI-H1703"]
+      ncbi_grch38_raw_counts_url: "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE150nnn/GSE150300_raw_counts_GRCh38.p13_NCBI.tsv.gz"
       download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE150nnn/GSE150300_raw_counts_GRCh38.p13_NCBI.tsv.gz"
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE150nnn/GSE150300/suppl/GSE150300_Raw_data_and_Normalized_counts.xlsx"
-      format: "xlsx"
-      count_type: "raw_and_normalized_counts"
+      format: "tsv.gz"
+      gene_id_type: "entrez_gene_id"
+      count_type: "raw_integer_counts"
+      preferred_source: "ncbi_grch38_raw_counts"
       overlap_status: "unseen_epithelial_cytokine_transfer"
-      notes: "Exploratory n=1 epithelial IFNG stimulation (CellGemma cytokine training is PBMC-only)."
+      notes: "Exploratory n=1 epithelial IFNG (20 ng/mL, 72 h); ready_for_deseq2=false. Prefer NCBI GRCh38 raw counts over duplicate-header 2-row XLSX."
       contrasts:
         - id: "GSE150300_H1703_IFNG"
           cell_line: "NCI-H1703"
           perturbation_type: "cytokine"
           perturbation: "IFNG"
+          dose: "20 ng/mL"
+          duration_h: 72
           n_ctrl: 1
           n_pert: 1
+          control_columns: ["GSM4546466"]
+          treated_columns: ["GSM4546467"]
+          control_gsms: ["GSM4546466"]
+          treated_gsms: ["GSM4546467"]
+          ready_for_deseq2: false
+          preferred_source: "ncbi_grch38_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           kg_symbol_verified: true
 
     - accession: "GSE292426"
       release_date: "2025-12"
       post_jan2025_cutoff: true
       stratum: "in_vivo_xenograft"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["NCI-H1703", "NCI-H2170"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292426/suppl/GSE292426_Normcounts_H1703_Veh_vs_TAK228.txt.gz"
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292426/suppl/GSE292426_Normcounts_H1703_Veh_vs_TAK228EIPA.txt.gz"
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292426/suppl/GSE292426_Normcounts_H2170_Veh_vs_TAK228.txt.gz"
-      format: "txt.gz"
-      count_type: "normalized_counts"
+      format: "tsv.gz"
+      gene_id_type: "hgnc_symbol"
+      count_type: "log2_cpm"
+      is_log2_transformed: true
+      preferred_source: "suppl_log2cpm_limma"
+      duplicate_header_fix:
+        file: "GSE292426_Normcounts_H2170_Veh_vs_TAK228.txt.gz"
+        duplicate_column: "H2170_Veh_1"
+        positional_rename:
+          2: "H2170_Veh_2"
       overlap_status: "unseen_cell_line"
-      notes: "Flagged as in vivo xenograft sub-stratum; Sapanisertib (TAK-228) seen in Tahoe."
+      notes: "log2(CPM) floats with negatives (-6.58 to +14.58): ready_for_deseq2=false, do NOT re-log. Fix duplicate H2170_Veh_1 header across columns 1 and 2."
       contrasts:
         - id: "GSE292426_H1703_sapanisertib"
           cell_line: "NCI-H1703"
           perturbation_type: "drug"
           perturbation: "Sapanisertib"
           aliases: ["TAK-228"]
+          dose: "1 mg/kg in vivo"
+          timepoint: "in_vivo_xenograft"
+          source_file: "GSE292426_Normcounts_H1703_Veh_vs_TAK228.txt.gz"
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["H1703_Veh_1", "H1703_Veh_2", "H1703_Veh_3"]
+          treated_columns: ["H1703_TAK228_1", "H1703_TAK228_2", "H1703_TAK228_3"]
+          control_gsms: ["GSM8858735", "GSM8858736", "GSM8858737"]
+          treated_gsms: ["GSM8858738", "GSM8858739", "GSM8858740"]
+          ready_for_deseq2: false
+          preferred_source: "suppl_log2cpm_limma"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: true
         - id: "GSE292426_H1703_sapanisertib_eipa"
           cell_line: "NCI-H1703"
           perturbation_type: "drug_combo"
           perturbation: ["Sapanisertib", "EIPA"]
+          dose: "1 mg/kg + 0.75 mg/kg in vivo"
+          timepoint: "in_vivo_xenograft"
+          source_file: "GSE292426_Normcounts_H1703_Veh_vs_TAK228EIPA.txt.gz"
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["H1703_Veh_1", "H1703_Veh_2", "H1703_Veh_3"]
+          treated_columns: ["H1703_TAK228EIPA_1", "H1703_TAK228EIPA_2", "H1703_TAK228EIPA_3"]
+          control_gsms: ["GSM8858735", "GSM8858736", "GSM8858737"]
+          treated_gsms: ["GSM8858741", "GSM8858742", "GSM8858743"]
+          ready_for_deseq2: false
+          preferred_source: "suppl_log2cpm_limma"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
         - id: "GSE292426_H2170_sapanisertib"
           cell_line: "NCI-H2170"
           perturbation_type: "drug"
           perturbation: "Sapanisertib"
           aliases: ["TAK-228"]
+          dose: "1 mg/kg in vivo"
+          timepoint: "in_vivo_xenograft"
+          source_file: "GSE292426_Normcounts_H2170_Veh_vs_TAK228.txt.gz"
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["H2170_Veh_1", "H2170_Veh_2", "H2170_Veh_3"]
+          treated_columns: ["H2170_TAK228_1", "H2170_TAK228_2", "H2170_TAK228_3"]
+          control_gsms: ["GSM8858744", "GSM8858745", "GSM8858746"]
+          treated_gsms: ["GSM8858747", "GSM8858748", "GSM8858749"]
+          ready_for_deseq2: false
+          preferred_source: "suppl_log2cpm_limma"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: true
 
     - accession: "GSE352065"
       release_date: "2026-10"
       post_jan2025_cutoff: true
       stratum: "calu1_2026_extension"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["Calu-1"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE352nnn/GSE352065/suppl/GSE352065_Calu1_15samples_gene_counts.tsv.gz"
       format: "tsv.gz"
-      count_type: "raw_counts"
+      gene_id_type: "ensembl_no_version+hgnc_symbol_last_col"
+      count_type: "raw_integer_counts"
+      preferred_source: "suppl_raw_counts"
       overlap_status: "unseen_cell_line_and_drug"
+      notes: "Pure integer raw counts (61,806 rows); GeneSymbol in last column (col 16)."
       contrasts:
-        - id: "GSE352065_Calu1_rmc6291"
+        - id: "GSE352065_Calu1_rmc6291_24h"
           cell_line: "Calu-1"
           perturbation_type: "drug"
           perturbation: "RMC-6291"
@@ -427,46 +805,222 @@ tier2:
           duration_h: 24
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["Calu1-RM-0-1_count", "Calu1-RM-0-2_count", "Calu1-RM-0-3_count"]
+          treated_columns: ["Calu1-RM-24-1_count", "Calu1-RM-24-2_count", "Calu1-RM-24-3_count"]
+          control_gsms: ["GSM10148264", "GSM10148265", "GSM10148266"]
+          treated_gsms: ["GSM10148270", "GSM10148271", "GSM10148272"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
+          drug_seen_in_tahoe: false
+        - id: "GSE352065_Calu1_rmc6291_48h"
+          cell_line: "Calu-1"
+          perturbation_type: "drug"
+          perturbation: "RMC-6291"
+          concentration_um: 0.1
+          duration_h: 48
+          n_ctrl: 3
+          n_pert: 3
+          control_columns: ["Calu1-RM-0-1_count", "Calu1-RM-0-2_count", "Calu1-RM-0-3_count"]
+          treated_columns: ["Calu1-RM-48-1_count", "Calu1-RM-48-2_count", "Calu1-RM-48-3_count"]
+          control_gsms: ["GSM10148264", "GSM10148265", "GSM10148266"]
+          treated_gsms: ["GSM10148273", "GSM10148274", "GSM10148275"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: false
+          drug_seen_in_tahoe: false
+        - id: "GSE352065_Calu1_rmc6291_72h"
+          cell_line: "Calu-1"
+          perturbation_type: "drug"
+          perturbation: "RMC-6291"
+          concentration_um: 0.1
+          duration_h: 72
+          n_ctrl: 3
+          n_pert: 3
+          control_columns: ["Calu1-RM-0-1_count", "Calu1-RM-0-2_count", "Calu1-RM-0-3_count"]
+          treated_columns: ["Calu1-RM-72-1_count", "Calu1-RM-72-2_count", "Calu1-RM-72-3_count"]
+          control_gsms: ["GSM10148264", "GSM10148265", "GSM10148266"]
+          treated_gsms: ["GSM10148276", "GSM10148277", "GSM10148278"]
+          ready_for_deseq2: true
+          preferred_source: "suppl_raw_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: false
           drug_seen_in_tahoe: false
 
     - accession: "GSE354488"
       release_date: "2026-11"
       post_jan2025_cutoff: true
       stratum: "calu1_2026_extension"
+      assay_type: "bulk_rna_seq"
       modality: "chemical"
       cell_lines: ["Calu-1"]
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE354nnn/GSE354488/suppl/GSE354488_DESeq2_all_normalized_counts.tsv.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE354nnn/GSE354488/suppl/GSE354488_DESeq2_Treatment_CALU1_vs_CDDO.tsv.gz"
+      de_table_url: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE354nnn/GSE354488/suppl/GSE354488_DESeq2_Treatment_CALU1_vs_CDDO.tsv.gz"
       format: "tsv.gz"
-      count_type: "deseq2_normalized_counts"
+      gene_id_type: "ensembl_with_version+hgnc_symbol"
+      count_type: "deseq2_size_factor_normalized_counts_float"
+      preferred_source: "suppl_author_deseq2_SIGN_FLIPPED_plus_norm_counts"
+      sign_flip: true
+      nrf2_positive_controls: ["HMOX1", "NQO1", "SLC7A11", "GCLM"]
       overlap_status: "unseen_cell_line_and_drug"
+      notes: "SIGN-FLIP TRAP: GSE354488_DESeq2_Treatment_CALU1_vs_CDDO.tsv.gz computes log2(DMSO / CDDO-Me). Negate log2FoldChange and verify against DESeq2_all_normalized_counts.tsv.gz (HMOX1/NQO1/SLC7A11/GCLM positive). Compound is CDDO-Me (bardoxolone methyl)."
       contrasts:
-        - id: "GSE354488_Calu1_cddo"
+        - id: "GSE354488_Calu1_cddo_me"
           cell_line: "Calu-1"
           perturbation_type: "drug"
-          perturbation: "CDDO"
+          perturbation: "CDDO-Me"
+          aliases: ["Bardoxolone methyl", "CDDO"]
           n_ctrl: 3
           n_pert: 3
+          control_columns: ["CALU1-DMSO-1", "CALU1-DMSO-2", "CALU1-DMSO-3"]
+          treated_columns: ["CALU1-CDDO-1", "CALU1-CDDO-2", "CALU1-CDDO-3"]
+          control_gsms: ["GSM10196226", "GSM10196227", "GSM10196228"]
+          treated_gsms: ["GSM10196223", "GSM10196224", "GSM10196225"]
+          ready_for_deseq2: false
+          sign_flip: true
+          preferred_source: "suppl_author_deseq2_SIGN_FLIPPED_plus_norm_counts"
+          in_original_plan: true
+          bonus_unseen_lusc: false
+          primary_timepoint: true
           drug_seen_in_tahoe: false
 
   audit_arms:
     - accession: "GSE162676"
       role: "cross_line_prmt1i_audit"
+      stratum: "audit_arm_cross_line_prmt1i"
+      assay_type: "bulk_rna_seq"
       perturbation: "GSK3368712"
+      ncbi_grch38_raw_counts_url: "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE162nnn/GSE162676_raw_counts_GRCh38.p13_NCBI.tsv.gz"
       download_urls:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE162nnn/GSE162676/suppl/GSE162676_DESeq2_output.concat.allsamples.txt.gz"
-      unseen_lusc_lines: ["NCI-H520", "SK-MES-1", "EBC-1", "LK-2"]
+        - "https://ftp.ncbi.nlm.nih.gov/geo/rnaseq_counts/GSE162nnn/GSE162676_raw_counts_GRCh38.p13_NCBI.tsv.gz"
+      unseen_lusc_lines: ["EBC-1", "LK-2", "NCI-H520", "SK-MES-1"]
       seen_control_line: "SW 900"
       excluded_lines: ["NCI-H226"]
-      notes: "DESeq2 LFCs paired with DepMap CCLE baselines; excludes NCI-H226 (mesothelioma)."
+      matched_ncbi_dmso_gsms:
+        EBC-1: ["GSM4956678"]
+        NCI-H520: ["GSM4956690"]
+        SK-MES-1: ["GSM4956694", "GSM4956695"]
+        SW 900: ["GSM4956698"]
+      external_baseline_fallback_lines: ["LK-2"]
+      notes: "Partial NCBI GRCh38 counts (9/40 GSMs) provide matched DMSO baselines for EBC-1, NCI-H520, SK-MES-1, SW 900; LK-2 uses external baseline fallback (GSE180712/DepMap). Strictly exclude mesothelioma NCI-H226."
+      contrasts:
+        - id: "GSE162676_EBC1_gsk3368712"
+          cell_line: "EBC-1"
+          perturbation_type: "drug"
+          perturbation: "GSK3368712"
+          concentration_um: 2.0
+          duration_h: 120
+          sample_name: "LUSC_EBC1_GSK712_DMSO_2000_D5"
+          baseline_source: "ncbi_matched_dmso"
+          baseline_gsms: ["GSM4956678"]
+          n_ctrl: 2
+          n_pert: 2
+          ready_for_deseq2: false
+          in_original_plan: true
+          bonus_unseen_lusc: false
+        - id: "GSE162676_LK2_gsk3368712"
+          cell_line: "LK-2"
+          perturbation_type: "drug"
+          perturbation: "GSK3368712"
+          concentration_um: 2.0
+          duration_h: 120
+          sample_name: "LUSC_LK2_GSK712_DMSO_2000_D5"
+          baseline_source: "external_fallback"
+          baseline_gsms: []
+          n_ctrl: 2
+          n_pert: 2
+          ready_for_deseq2: false
+          in_original_plan: true
+          bonus_unseen_lusc: false
+        - id: "GSE162676_H520_gsk3368712"
+          cell_line: "NCI-H520"
+          perturbation_type: "drug"
+          perturbation: "GSK3368712"
+          concentration_um: 2.0
+          duration_h: 120
+          sample_name: "LUSC_NCIH520_GSK712_DMSO_2000_D5"
+          baseline_source: "ncbi_matched_dmso"
+          baseline_gsms: ["GSM4956690"]
+          n_ctrl: 2
+          n_pert: 2
+          ready_for_deseq2: false
+          in_original_plan: true
+          bonus_unseen_lusc: false
+        - id: "GSE162676_SKMES1_gsk3368712"
+          cell_line: "SK-MES-1"
+          perturbation_type: "drug"
+          perturbation: "GSK3368712"
+          concentration_um: 2.0
+          duration_h: 120
+          sample_name: "LUSC_SKMES1_GSK712_DMSO_2000_D5"
+          baseline_source: "ncbi_matched_dmso"
+          baseline_gsms: ["GSM4956694", "GSM4956695"]
+          n_ctrl: 2
+          n_pert: 2
+          ready_for_deseq2: false
+          in_original_plan: true
+          bonus_unseen_lusc: false
+        - id: "GSE162676_SW900_gsk3368712"
+          cell_line: "SW 900"
+          perturbation_type: "drug"
+          perturbation: "GSK3368712"
+          concentration_um: 2.0
+          duration_h: 120
+          sample_name: "LUSC_SW900_GSK712_DMSO_2000_D5"
+          baseline_source: "ncbi_matched_dmso"
+          baseline_gsms: ["GSM4956698"]
+          n_ctrl: 2
+          n_pert: 2
+          ready_for_deseq2: false
+          in_original_plan: true
+          bonus_unseen_lusc: false
     - accession: "GSE92742"
       role: "l1000_bulk_decoder_audit"
-      cell_line: "HCC15"
+      stratum: "audit_arm_l1000_cross_assay"
+      assay_type: "l1000"
+      quarantined_audit_arm: true
+      cell_line: "HCC-15"
+      l1000_cell_id: "HCC15"
+      cellosaurus_id: "CVCL_2057"
+      excluded_adenosquamous_lines: ["NCIH596"]
       n_trt_cp: 362
       n_unique_compounds: 356
       n_dmso_controls: 17
+      duration_h: 6
+      n_landmark_genes: 978
+      n_total_genes: 12328
+      geo_metadata_urls:
+        sig_info: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE92nnn/GSE92742/suppl/GSE92742_Broad_LINCS_sig_info.txt.gz"
+        gene_info: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE92nnn/GSE92742/suppl/GSE92742_Broad_LINCS_gene_info.txt.gz"
+        pert_info: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE92nnn/GSE92742/suppl/GSE92742_Broad_LINCS_pert_info.txt.gz"
+        cell_info: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE92nnn/GSE92742/suppl/GSE92742_Broad_LINCS_cell_info.txt.gz"
+      clue_s3_lincs2020:
+        level5_trt_cp_gctx: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/level5/level5_beta_trt_cp_n720216x12328.gctx"
+        siginfo: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/siginfo_beta.txt"
+        geneinfo: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/geneinfo_beta.txt"
+        cellinfo: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/cellinfo_beta.txt"
       overlap_status: "potentially_seen_in_l1000_training"
-      notes: "Quarantined audit arm comparing pretrained l1000 decoder vs calibrated LUSC bulk decoder. Never mixed into unseen scores."
+      notes: "Quarantined audit arm (quarantined_audit_arm=true): HCC15 362 trt_cp (6 h) + 17 ctl_vehicle via Clue.io S3 uncompressed LINCS2020 HTTP byte-range slicing (~18 MB). Never mixed into primary zero-shot OOD aggregates."
+      contrasts:
+        - id: "GSE92742_HCC15_l1000_trt_cp_audit"
+          cell_line: "HCC-15"
+          perturbation_type: "drug"
+          perturbation: "L1000_HCC15_356_compounds"
+          duration_h: 6
+          n_ctrl: 17
+          n_pert: 362
+          ready_for_deseq2: false
+          quarantined_audit_arm: true
+          in_original_plan: true
+          bonus_unseen_lusc: false
 
 tier3:
   description: "Clinical LUSC neoadjuvant immunotherapy scRNA-seq cohorts + empirical leakage-inflation control"

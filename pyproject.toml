@@ -48,6 +48,17 @@ bio = [
   "rdkit>=2024.3.1",
   "gseapy>=1.1.0",
   "cell-eval>=0.8.2",
+  "xlrd>=2.0.1",
+  "openpyxl>=3.1.0",
+  "pydeseq2>=0.4.12",
+  "fsspec>=2024.2.0",
+  "aiohttp>=3.9.0",
+  "h5py>=3.10.0",
+]
+features = [
+  "rdkit>=2024.3.1",
+  "torch>=2.5.0",
+  "transformers>=4.45.0",
 ]
 dev = [
   "pytest>=8.0.0",
@@ -55,6 +66,10 @@ dev = [
   "nbformat>=5.10.0",
   "torch>=2.5.0",
   "safetensors>=0.5.0",
+  "xlrd>=2.0.1",
+  "openpyxl>=3.1.0",
+  "h5py>=3.10.0",
+  "aiohttp>=3.9.0",
 ]
 
 [tool.setuptools.packages.find]
