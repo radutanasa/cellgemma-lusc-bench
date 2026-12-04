@@ -1,4 +1,4 @@
-"""CellGemma Table M.2 prompt builders and strict Gemma 4 turn wrapper."""
+"""CellGemma Table M.2 prompt builders, Tier 2 modality formatters, and Gemma 4 turn wrapper."""
 
 from cellgemma_lusc.prompts.builder import (
     PREAMBLES,
@@ -14,17 +14,51 @@ from cellgemma_lusc.prompts.builder import (
     top_k_gene_sentence,
     wrap_gemma4_turn,
 )
+from cellgemma_lusc.prompts.tier2_prompts import (
+    BONUS_STRATA,
+    EXPLORATORY_STRATA,
+    PRIOR_MODE_ALIASES,
+    QUARANTINED_STRATUM,
+    TIER2_EVAL_STRATA,
+    TIER2_SEEN_TAHOE_DRUGS,
+    VALID_SCALING_VIEWS,
+    assign_tier2_eval_stratum,
+    build_hcc15_l1000_audit_prompt_items,
+    build_tier2_prompt_items,
+    compute_ctrl_expression_view,
+    format_tier2_perturbation_text,
+    is_contrast_unseen_cell_line,
+    load_kg_sentences,
+    normalize_prior_mode,
+    parse_concentration_um_list,
+)
 
 __all__ = [
+    "BONUS_STRATA",
+    "EXPLORATORY_STRATA",
     "PREAMBLES",
     "PRIOR_LABELS",
+    "PRIOR_MODE_ALIASES",
+    "QUARANTINED_STRATUM",
+    "TIER2_EVAL_STRATA",
+    "TIER2_SEEN_TAHOE_DRUGS",
+    "VALID_SCALING_VIEWS",
+    "assign_tier2_eval_stratum",
+    "build_hcc15_l1000_audit_prompt_items",
     "build_prompt",
+    "build_tier2_prompt_items",
     "canonicalize_smiles",
+    "compute_ctrl_expression_view",
     "format_clinical_perturbation",
     "format_cytokine_perturbation",
     "format_drug_combination",
     "format_drug_perturbation",
     "format_genetic_perturbation",
+    "format_tier2_perturbation_text",
+    "is_contrast_unseen_cell_line",
+    "load_kg_sentences",
+    "normalize_prior_mode",
+    "parse_concentration_um_list",
     "tokenize_for_cellgemma",
     "top_k_gene_sentence",
     "wrap_gemma4_turn",

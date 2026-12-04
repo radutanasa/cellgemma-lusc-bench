@@ -18,6 +18,7 @@ NOTEBOOKS_DIR = REPO_ROOT / "notebooks"
 NB_PATH = NOTEBOOKS_DIR / "01_week1_smoke_sw900.ipynb"
 TIER1_NB_PATH = NOTEBOOKS_DIR / "02_tier1_sw900_100drugs.ipynb"
 TIER2_NB_PATH = NOTEBOOKS_DIR / "03_tier2_geo_lusc_prep.ipynb"
+WEEK3_NB_PATH = NOTEBOOKS_DIR / "04_tier2_inference_and_baselines.ipynb"
 ALL_NOTEBOOKS = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
 
 
@@ -283,3 +284,69 @@ def test_tier2_notebook_split_stage_execution_has_no_undefined_names():
     # Standalone QC summary stage resuming from Drive JSON
     summary_only = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 14))
     _assert_no_ruff_name_errors(summary_only, label="03_tier2 Setup + Stage 6 Summary only")
+
+
+def test_week3_notebook_valid_nbformat_and_dual_phase_guardrails():
+    raw = json.loads(WEEK3_NB_PATH.read_text(encoding="utf-8"))
+    assert raw["nbformat"] == 4
+    assert raw["nbformat_minor"] >= 5
+    assert isinstance(raw["cells"], list) and len(raw["cells"]) >= 14
+
+    nb = nbformat.reads(WEEK3_NB_PATH.read_text(encoding="utf-8"), as_version=4)
+    nbformat.validate(nb)
+
+    full_source = "\n".join("".join(cell.get("source", [])) for cell in raw["cells"])
+    # Phase A (Colab L4 GPU)
+    assert "PHASE A" in full_source
+    assert "/content/hf_cache" in full_source
+    assert "/content/.env" in full_source
+    assert "load_colab_secrets" in full_source
+    assert "ensure_drive_mounted" in full_source
+    assert 'Path("/content/drive/MyDrive").is_dir()' in full_source
+    assert "importlib.invalidate_caches()" in full_source
+    assert "build_tier2_prompt_items" in full_source
+    assert "build_hcc15_l1000_audit_prompt_items" in full_source
+    assert "extract_esm2_embeddings" in full_source
+    assert "VLLMCellGemmaRunner" in full_source
+    assert "disable_cutedsl_warmup=True" in full_source
+    assert "should_auto_unassign" in full_source
+    assert "unassign_colab_runtime" in full_source
+    # Phase B (Colab CPU High-RAM / T4)
+    assert "PHASE B" in full_source
+    assert "sweep_pretrained_decoders" in full_source
+    assert "PRETRAINED_SWEEP_DECODERS" in full_source
+    assert "run_residual_mlp_tier1_cv" in full_source
+    assert "run_residual_mlp_tier2_cv" in full_source
+    assert "run_rhaister_tier1_cv" in full_source
+    assert "run_rhaister_tier2_cv" in full_source
+    assert "LINCSCMapBaseline" in full_source
+    assert "summarize_benchmark_by_stratum" in full_source
+    assert "paired_method_comparisons" in full_source
+    assert "tier2_benchmark_by_stratum.csv" in full_source
+    assert "tier2_paired_stats_vs_baselines.csv" in full_source
+
+
+def test_week3_notebook_split_phase_execution_has_no_undefined_names():
+    """Verify Setup+Phase A and Setup+Phase B run cleanly in fresh Colab runtimes (no F821)."""
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(WEEK3_NB_PATH)}
+
+    # Setup + Phase A full (L4 GPU)
+    phase_a_full = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 5, 6, 7, 8, 9))
+    _assert_no_ruff_name_errors(phase_a_full, label="04_tier2 Setup + Phase A (full)")
+
+    # Setup + Phase A skipping optional ESM-2 extraction cell (7)
+    phase_a_skip_esm2 = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 5, 6, 8, 9))
+    _assert_no_ruff_name_errors(phase_a_skip_esm2, label="04_tier2 Setup + Phase A (skip ESM-2)")
+
+    # Setup + Phase B full (fresh CPU High-RAM / T4 runtime reading saved Drive JSONL)
+    phase_b_full = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 11, 12, 13, 14, 15, 16))
+    _assert_no_ruff_name_errors(phase_b_full, label="04_tier2 Setup + Phase B (full)")
+
+    # Setup + Phase B skipping Tier 1 Gate 3 cell (13)
+    phase_b_skip_t1 = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 11, 12, 14, 15, 16))
+    _assert_no_ruff_name_errors(phase_b_skip_t1, label="04_tier2 Setup + Phase B (skip Tier 1)")
+
+    # Setup + Phase B resuming directly at B.4 publication stats cell (15) from Drive CSVs
+    phase_b_resume_stats = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 11, 15, 16))
+    _assert_no_ruff_name_errors(phase_b_resume_stats, label="04_tier2 Setup + Phase B (resume B.4 stats)")
+
