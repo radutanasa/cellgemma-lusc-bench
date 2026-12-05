@@ -352,4 +352,12 @@ def test_b5_lincs_cmap_fails_loud_on_empty_bundle_and_stale_zeros():
         {"method": "B5_lincs_cmap", "stratum": "in_vitro_chemical", "pearson_delta": 0.14, "top50_dir_match": 0.56},
         {"method": "B5_lincs_cmap", "stratum": "genetic_kd_ko", "pearson_delta": 0.0, "top50_dir_match": 0.0},
     ]
-    validate_b5_not_stale_zeros(valid_rows)
+    validate_b5_not_stale_zeros(valid_rows, require_present=True)
+
+    # Absent B5 rows: silent when require_present=False, raises ValueError when require_present=True
+    no_b5_rows = [
+        {"method": "B1_zero_delta", "stratum": "in_vitro_chemical", "pearson_delta": 0.0, "top50_dir_match": 0.0},
+    ]
+    validate_b5_not_stale_zeros(no_b5_rows, require_present=False)
+    with pytest.raises(ValueError, match="found 0 rows"):
+        validate_b5_not_stale_zeros(no_b5_rows, require_present=True)

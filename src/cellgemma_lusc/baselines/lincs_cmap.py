@@ -387,14 +387,22 @@ def validate_b5_not_stale_zeros(
     per_contrast_rows: Sequence[Mapping[str, Any]],
     *,
     method_name: str = "B5_lincs_cmap",
+    require_present: bool = False,
 ) -> None:
-    """Fail loudly if `B5_lincs_cmap` rows are degenerate all-zeros on every chemical contrast.
+    """Fail loudly if `B5_lincs_cmap` rows are missing (when required) or degenerate all-zeros.
 
     Prevents stale `tier2_baselines_per_contrast.csv` caches produced from an empty 0-signature
-    `tier2_l1000_hcc15_audit.npz` bundle from silently polluting summary or paired-stats tables.
+    `tier2_l1000_hcc15_audit.npz` bundle—or partial interrupted globals missing B5—from silently
+    polluting summary or paired-stats tables.
     """
     b5_rows = [r for r in per_contrast_rows if str(r.get("method")) == method_name]
     if not b5_rows:
+        if require_present:
+            raise ValueError(
+                f"Expected {method_name!r} rows in evaluation results (L1000 bundle is present), "
+                "but found 0 rows. Recompute Tier 2 baselines (Notebook 04 Cell 14 / "
+                "scripts/run_week3_baselines.py)."
+            )
         return
     chem_rows = [r for r in b5_rows if str(r.get("stratum", "")) not in _NON_CHEMICAL_STRATA]
     if not chem_rows:

@@ -94,6 +94,26 @@ from cellgemma_lusc.prompts.tier2_prompts import (  # noqa: E402
 DEFAULT_TIER2_SUBDIR = "tier2"
 DEFAULT_MODEL_ID = "google/cellgemma-e4b"
 
+EXPECTED_NON_B5_BASELINES: frozenset[str] = frozenset(
+    {
+        "B1_zero_delta",
+        "B2_mean_shift_pretrained_tahoe",
+        "B2_mean_shift_loso",
+        "B2_mean_shift_loco",
+        "B3_residual_mlp_loso",
+        "B3_residual_mlp_loco",
+        "B4_rhaister_loso",
+        "B4_rhaister_loco",
+    }
+)
+
+
+def _atomic_write_csv(df: pd.DataFrame, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    df.to_csv(tmp_path, index=False)
+    os.replace(tmp_path, target)
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
@@ -505,8 +525,8 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
             sweep_rows.extend(rows)
             all_per_contrast_rows.extend(rows)
 
-        pd.DataFrame(sweep_rows).to_csv(
-            paths.metrics_dir / "tier2_pretrained_decoder_sweep.csv", index=False
+        _atomic_write_csv(
+            pd.DataFrame(sweep_rows), paths.metrics_dir / "tier2_pretrained_decoder_sweep.csv"
         )
         print(f"[sweep] Evaluated {len(sweep['unseen_runs'])} (decoder, view) runs -> tier2_pretrained_decoder_sweep.csv", flush=True)
     else:
@@ -525,12 +545,33 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
     if args.only_refresh_b5 and baselines_csv_path.is_file():
         existing_base_df = pd.read_csv(baselines_csv_path)
         non_b5_df = existing_base_df[existing_base_df["method"].astype(str) != "B5_lincs_cmap"]
-        if not non_b5_df.empty:
+        expected_non_b5 = set(EXPECTED_NON_B5_BASELINES)
+        if tahoe_mean_delta is None:
+            expected_non_b5.discard("B2_mean_shift_pretrained_tahoe")
+        present_methods = set(non_b5_df["method"].astype(str).unique()) if not non_b5_df.empty else set()
+        missing_methods = sorted(expected_non_b5 - present_methods)
+        expected_cids = set(bundle.contrast_ids)
+        incomplete_methods = sorted(
+            m
+            for m in (expected_non_b5 & present_methods)
+            if not expected_cids.issubset(
+                set(non_b5_df.loc[non_b5_df["method"].astype(str) == m, "contrast_id"].astype(str))
+            )
+        )
+        if not missing_methods and not incomplete_methods:
             preserved_baseline_rows = non_b5_df.to_dict(orient="records")
             did_only_refresh_b5 = True
             print(
-                f"[baselines] --only-refresh-b5 active: keeping {len(preserved_baseline_rows)} "
-                f"existing B1-B4 rows from {baselines_csv_path}; recomputing B5_lincs_cmap only.",
+                f"[baselines] --only-refresh-b5 active: verified all {len(expected_non_b5)} "
+                f"B1-B4 methods ({len(preserved_baseline_rows)} rows) in {baselines_csv_path}; "
+                "recomputing B5_lincs_cmap only.",
+                flush=True,
+            )
+        else:
+            print(
+                f"[baselines] --only-refresh-b5 cannot reuse {baselines_csv_path} "
+                f"(missing_methods={missing_methods}, incomplete_contrasts={incomplete_methods}); "
+                "recomputing full B1-B5 baselines.",
                 flush=True,
             )
 
@@ -643,16 +684,17 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
 
-    validate_b5_not_stale_zeros(baseline_rows)
-    pd.DataFrame(baseline_rows).to_csv(baselines_csv_path, index=False)
+    require_b5 = l1000_path.is_file()
+    validate_b5_not_stale_zeros(baseline_rows, require_present=require_b5)
+    _atomic_write_csv(pd.DataFrame(baseline_rows), baselines_csv_path)
 
     # 4. Stratum summary with 10,000x bootstrap 95% CIs + paired Wilcoxon BH-FDR
-    validate_b5_not_stale_zeros(all_per_contrast_rows)
+    validate_b5_not_stale_zeros(all_per_contrast_rows, require_present=require_b5)
     stratum_summary = summarize_benchmark_by_stratum(
         all_per_contrast_rows, n_boot=args.n_boot, seed=args.seed
     )
-    pd.DataFrame(stratum_summary).to_csv(
-        paths.metrics_dir / "tier2_benchmark_by_stratum.csv", index=False
+    _atomic_write_csv(
+        pd.DataFrame(stratum_summary), paths.metrics_dir / "tier2_benchmark_by_stratum.csv"
     )
 
     primary_ref = f"cellgemma_{args.primary_decoder}__{args.primary_scaling_view}"
@@ -666,8 +708,8 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
         n_boot=args.n_boot,
         seed=args.seed,
     )
-    pd.DataFrame(paired_stats).to_csv(
-        paths.metrics_dir / "tier2_paired_stats_vs_baselines.csv", index=False
+    _atomic_write_csv(
+        pd.DataFrame(paired_stats), paths.metrics_dir / "tier2_paired_stats_vs_baselines.csv"
     )
 
     week3_summary = {

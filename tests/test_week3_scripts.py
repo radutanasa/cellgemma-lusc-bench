@@ -351,3 +351,27 @@ def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypa
     assert summary3["only_refreshed_b5"] is True
     df_base3 = pd.read_csv(metrics_dir / "tier2_baselines_per_contrast.csv")
     assert {"B1_zero_delta", "B3_residual_mlp_loso", "B5_lincs_cmap"} <= set(df_base3["method"])
+
+    # Fourth run: drop one of the 8 B1-B4 methods from cached CSV -> --only-refresh-b5 must fall back to full recompute
+    orig_mlp = mod.run_residual_mlp_tier2_cv
+    # Restore real MLP runner wrapped with a call counter
+    from cellgemma_lusc.baselines.residual_mlp import run_residual_mlp_tier2_cv as real_mlp_cv
+
+    mlp_fallback = {"count": 0}
+
+    def _counting_real_mlp(*a, **kw):
+        mlp_fallback["count"] += 1
+        return real_mlp_cv(*a, **kw)
+
+    monkeypatch.setattr(mod, "run_residual_mlp_tier2_cv", _counting_real_mlp)
+    partial_df = df_base3[df_base3["method"] != "B4_rhaister_loco"]
+    partial_df.to_csv(metrics_dir / "tier2_baselines_per_contrast.csv", index=False)
+
+    summary4 = mod.run_week3_baselines(
+        mod.build_arg_parser().parse_args(base_cli + ["--reuse-pretrained-sweep", "--only-refresh-b5"])
+    )
+    assert summary4["only_refreshed_b5"] is False
+    assert mlp_fallback["count"] == 2  # LOSO + LOCO recomputed
+    df_base4 = pd.read_csv(metrics_dir / "tier2_baselines_per_contrast.csv")
+    assert mod.EXPECTED_NON_B5_BASELINES | {"B5_lincs_cmap"} == set(df_base4["method"])
+    assert orig_mlp is not None

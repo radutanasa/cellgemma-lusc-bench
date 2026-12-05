@@ -326,10 +326,23 @@ def test_week3_notebook_valid_nbformat_and_dual_phase_guardrails():
     assert "run_rhaister_tier2_cv" in full_source
     assert "LINCSCMapBaseline" in full_source
     assert "validate_b5_not_stale_zeros" in full_source
+    assert "EXPECTED_NON_B5_METHODS" in full_source
     assert "summarize_benchmark_by_stratum" in full_source
     assert "paired_method_comparisons" in full_source
     assert "tier2_benchmark_by_stratum.csv" in full_source
     assert "tier2_paired_stats_vs_baselines.csv" in full_source
+
+    # Verify atomic global assignment (Cell 12 & 14) and Drive-CSV-first precedence (Cell 15)
+    code_cells = dict(_load_code_cells(WEEK3_NB_PATH))
+    cell12 = code_cells[12]
+    assert cell12.index("os.replace(_tmp_sweep, sweep_csv)") < cell12.index("sweep_per_contrast_rows = _sweep_rows")
+    cell14 = code_cells[14]
+    assert cell14.index("os.replace(_tmp_base, baselines_csv)") < cell14.index("baseline_per_contrast_rows = _baseline_rows")
+    assert "require_present=l1000_npz_t2.is_file()" in cell14
+    cell15 = code_cells[15]
+    assert cell15.index("if sweep_csv_in.is_file():") < cell15.index('elif globals().get("sweep_per_contrast_rows"):')
+    assert cell15.index("if baselines_csv_in.is_file():") < cell15.index('elif globals().get("baseline_per_contrast_rows"):')
+    assert 'require_present=(TIER2_DIR / "tier2_l1000_hcc15_audit.npz").is_file()' in cell15
 
 
 def test_week3_notebook_split_phase_execution_has_no_undefined_names():
