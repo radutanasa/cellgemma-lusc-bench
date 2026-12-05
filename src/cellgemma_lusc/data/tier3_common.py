@@ -158,6 +158,8 @@ def download_ftp_file(
     if not force and target.is_file() and target.stat().st_size > 0:
         return target
 
+    print(f"[tier3-download] Fetching {cleaned_url} -> {target.name} ...", flush=True)
+    t_dl = time.perf_counter()
     last_err: Exception | None = None
     for attempt in range(max_retries):
         try:
@@ -178,7 +180,13 @@ def download_ftp_file(
                     while chunk := resp.read(chunk_size):
                         out.write(chunk)
 
-            return _atomic_write(target, _stream, binary=True)
+            saved = _atomic_write(target, _stream, binary=True)
+            mb = saved.stat().st_size / (1024 * 1024)
+            print(
+                f"[tier3-download] Ready {saved.name} ({mb:.1f} MiB in {time.perf_counter() - t_dl:.1f}s)",
+                flush=True,
+            )
+            return saved
         except Exception as exc:
             last_err = exc
             if attempt + 1 < max_retries:

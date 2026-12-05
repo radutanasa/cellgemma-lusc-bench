@@ -114,7 +114,8 @@ def prepare_tier3_clinical_cohorts(
     bundle_paths: dict[str, dict[str, str]] = {}
     prompt_records: list[Tier3PromptRecord] = []
 
-    for cohort_key in ordered_cohorts:
+    for cohort_idx, cohort_key in enumerate(ordered_cohorts, start=1):
+        print(f"[tier3-prep] ({cohort_idx}/{len(ordered_cohorts)}) Preparing cohort {cohort_key} ...", flush=True)
         if cohort_key == "GSE207422":
             bundle = load_gse207422_cohort(
                 raw_path,
@@ -142,6 +143,11 @@ def prepare_tier3_clinical_cohorts(
             )
 
         written = save_tier3_bundle(bundle, out_path)
+        print(
+            f"[tier3-prep] Saved {bundle.cohort_id}: {len(bundle.records)} contrasts x "
+            f"{len(bundle.gene_names):,} genes -> {written['npz']}",
+            flush=True,
+        )
         bundles.append(bundle)
         bundle_paths[bundle.cohort_id] = {k: str(v) for k, v in written.items()}
 

@@ -100,9 +100,9 @@ def _map_compartment(label: Any) -> str:
         return "other"
     if s in ("t", "nk", "t/nk", "t_nk", "t cell", "nk cell", "t/nk cell") or any(k in s for k in ("t/nk", "t_nk", "t cell", "nk cell", "cd4", "cd8", "treg", "ilc")):
         return "t_nk"
-    if s in ("b", "plasma", "b cell", "b/plasma", "b_plasma") or any(k in s for k in ("b cell", "b_plasma", "b/plasma", "plasma")):
+    if s in ("b", "plasma", "b cell", "b/plasma", "b_plasma", "b&plasma") or any(k in s for k in ("b cell", "b_plasma", "b/plasma", "b&plasma", "plasma")):
         return "b_plasma"
-    return "myeloid" if (s in ("mnp", "myeloid", "myeloid cell") or any(k in s for k in ("myeloid", "mnp", "macroph", "monocyt", "dc", "dendrit", "momac"))) else "other"
+    return "myeloid" if (s in ("mnp", "myeloid", "myeloid cell", "pdc") or any(k in s for k in ("myeloid", "mnp", "macroph", "monocyt", "dc", "dendrit", "momac"))) else "other"
 
 
 def parse_gse243013_metadata(meta_path: Path) -> pd.DataFrame:
@@ -113,17 +113,20 @@ def parse_gse243013_metadata(meta_path: Path) -> pd.DataFrame:
             df[col] = df[col].astype("string").str.replace(r"(?i)\bunknowm\b", "unknown", regex=True)
     df["cell_row_idx"] = np.arange(len(df), dtype=np.int64)
     cols = list(df.columns)
-    bc_col = _find_col(cols, ("cell_id", "barcode", "cell", "cell_barcode", "unnamed_0"))
-    pat_col = _find_col(cols, ("patient_id", "sample_id", "patient", "sample", "orig_ident", "donor_id"))
+    bc_col = _find_col(cols, ("cell_id", "cellid", "barcode", "cell", "cell_barcode", "cellbarcode", "unnamed_0"))
+    pat_col = _find_col(cols, ("patient_id", "patientid", "sample_id", "sampleid", "patient", "sample", "orig_ident", "donor_id"))
     hist_col = _find_col(cols, ("cancer_type", "histology", "pathology", "pathological_type", "tumor_type", "subtype", "disease"), ("histol", "cancer_type", "pathol"))
     lin_col = _find_col(cols, ("major_cell_type", "cell_type_major", "major_lineage", "celltype_major", "cell_type", "celltype", "lineage"), ("major_cell", "cell_type", "lineage"))
     resp_col = _find_col(cols, ("pathological_response", "pathologic_response", "response_label", "response", "mpr_status"), ("patholog", "response"))
-    pd1_col = _find_col(cols, ("anti_pd1", "anti_pd_1", "pd1_antibody", "pd1", "immunotherapy", "anti_pd1_agent"), ("anti_pd1", "anti_pd_1", "pd1", "immunother"))
+    pd1_col = _find_col(cols, ("anti_pd1_therapy", "anti_pd1", "anti_pd_1", "pd1_antibody", "pd1", "immunotherapy", "anti_pd1_agent"), ("anti_pd1", "anti_pd_1", "pd1", "immunother"))
     chemo_col = _find_col(cols, ("chemotherapy", "chemo", "chemo_regimen", "chemo_backbone"), ("chemo",))
     tgt_col = _find_col(cols, ("targeted_therapy", "target_therapy", "targeted", "anti_angiogenesis", "anti_angiogenic"), ("target", "angio"))
     reg_col = _find_col(cols, ("treatment", "treatment_arm", "regimen", "therapy", "therapy_type", "treatment_type", "treatment_regimen"))
     if not (pat_col and hist_col and lin_col):
-        raise ValueError(f"Missing required GSE243013 columns (patient={pat_col}, hist={hist_col}, lineage={lin_col}).")
+        raise ValueError(
+            f"Missing required GSE243013 columns (patient={pat_col}, hist={hist_col}, lineage={lin_col}; "
+            f"available_columns={cols})."
+        )
     sub = df.loc[df[hist_col].map(lambda v: (lo := _str_val(v).lower()) != "" and "adeno" not in lo and lo not in ("luad", "asc", "sclc", "lcnec") and ("lusc" in lo or "squamous" in lo or lo == "scc"))].copy()
     if sub.empty:
         return pd.DataFrame(columns=["cell_row_idx", "barcode", "patient_id", "compartment", "treatment_arm", "is_primary_chemo_io", "response_label"])
@@ -237,6 +240,9 @@ def _is_rna(ftype: str | None, fid: str, fname: str) -> bool:
 
 def _strip_bc(bc: str) -> str:
     s = str(bc).strip()
+    if "_" not in s and ":" not in s:
+        base = s.rsplit("-", 1)[0] if ("-" in s and s.rsplit("-", 1)[1].isdigit()) else s
+        return base.upper()
     m = _BC_RE.search(s)
     return re.sub(r"-\d+$", "", m.group(1) if m else s.rsplit("_", 1)[-1].rsplit(":", 1)[-1]).upper()
 
@@ -246,7 +252,26 @@ def _filter_barcodes(barcodes: Sequence[str], valid_barcodes: set[str] | None) -
         return list(range(len(barcodes)))
     exact = {str(b).strip() for b in valid_barcodes}
     kept = [i for i, b in enumerate(barcodes) if str(b).strip() in exact]
-    return kept if kept else [i for i, b in enumerate(barcodes) if _strip_bc(b) in {_strip_bc(v) for v in valid_barcodes}]
+    if kept:
+        return kept
+    stripped_valid = {_strip_bc(v) for v in valid_barcodes}
+    return [i for i, b in enumerate(barcodes) if _strip_bc(b) in stripped_valid]
+
+
+def _match_triplet_entry(entries: Mapping[str, Any], candidates: Sequence[str]) -> Any | None:
+    """Match a 10x triplet file by exact filename first, then suffix (e.g. `*_barcodes.tsv`)."""
+    lower_map = {k.lower(): v for k, v in entries.items()}
+    for cand in candidates:
+        c_low = cand.lower()
+        if c_low in lower_map:
+            return lower_map[c_low]
+    for cand in candidates:
+        c_low = cand.lower()
+        for name, val in entries.items():
+            n_low = name.lower()
+            if n_low.endswith(f"_{c_low}") or n_low.endswith(f"-{c_low}") or n_low.endswith(f".{c_low}") or n_low.endswith(c_low):
+                return val
+    return None
 
 
 def _load_10x_mtx(bc_fh: TextIO, ft_fh: TextIO, mx_fh: TextIO, valid_barcodes: set[str] | None) -> tuple[list[str], list[str], sp.csr_matrix]:
@@ -299,17 +324,21 @@ def load_gse154826_10x_batch(batch_path: Path, *, valid_barcodes: set[str] | Non
 
     if path.is_dir():
         files = {p.name: p for p in path.rglob("*") if p.is_file() and not p.name.startswith("._")}
-        bc_p, ft_p, mx_p = (next((files[k] for k in ks if k in files), None) for ks in _TRIPLET_KEYS)
+        bc_p, ft_p, mx_p = (_match_triplet_entry(files, ks) for ks in _TRIPLET_KEYS)
         if not (bc_p and ft_p and mx_p):
-            raise FileNotFoundError(f"Incomplete 10x MTX directory at {path}")
+            raise FileNotFoundError(
+                f"Incomplete 10x MTX directory at {path} (found={sorted(files.keys())[:10]})"
+            )
         with _open_text(bc_p) as bfh, _open_text(ft_p) as ffh, _open_text(mx_p) as mfh:
             return _load_10x_mtx(bfh, ffh, mfh, valid_barcodes)
     if path.is_file() and tarfile.is_tarfile(path):
         with tarfile.open(path, "r:*") as tf:
             members = {Path(m.name).name: m for m in tf.getmembers() if m.isfile() and not Path(m.name).name.startswith("._")}
-            bc_m, ft_m, mx_m = (next((members[k] for k in ks if k in members), None) for ks in _TRIPLET_KEYS)
+            bc_m, ft_m, mx_m = (_match_triplet_entry(members, ks) for ks in _TRIPLET_KEYS)
             if not (bc_m and ft_m and mx_m):
-                raise FileNotFoundError(f"Incomplete 10x MTX tarball at {path}")
+                raise FileNotFoundError(
+                    f"Incomplete 10x MTX tarball at {path} (found={sorted(members.keys())[:10]})"
+                )
             def _wrap(m: tarfile.TarInfo) -> TextIO:
                 if (raw := tf.extractfile(m)) is None:
                     raise FileNotFoundError(f"Could not extract {m.name} from {path}")
@@ -341,25 +370,44 @@ def build_patient_balanced_baseline(patient_to_pseudobulks: Mapping[str, np.ndar
 
 def _parse_gse154826_annotations(cell_meta: Path, annots_list: Path | None, batches: Sequence[GSE154826BatchSpec]) -> dict[str, dict[str, str]]:
     meta = pd.read_csv(cell_meta, low_memory=False)
-    if annots_list is not None and annots_list.is_file():
+    if annots_list is not None and annots_list.is_file() and _find_col(list(meta.columns), ("lineage", "major_lineage", "compartment")) is None:
         ann = pd.read_csv(annots_list, low_memory=False)
-        shared = [c for c in meta.columns if c in ann.columns and re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_") in ("cluster_id", "cluster", "sub_lineage", "mc", "metacell")]
-        if shared and _find_col(list(meta.columns), ("lineage", "major_lineage", "compartment")) is None:
-            meta = meta.merge(ann, on=shared[0], how="left")
+        m_cl = _find_col(list(meta.columns), ("cluster_id", "cluster", "sub_lineage", "mc", "metacell"))
+        a_cl = _find_col(list(ann.columns), ("cluster", "cluster_id", "sub_lineage", "mc", "metacell"))
+        if m_cl and a_cl:
+            meta = meta.copy()
+            ann = ann.copy()
+            meta["_cluster_join_key"] = meta[m_cl].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+            ann["_cluster_join_key"] = ann[a_cl].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+            ann_cols = ["_cluster_join_key"] + [c for c in ann.columns if c not in meta.columns and c != "_cluster_join_key"]
+            meta = meta.merge(ann[ann_cols].drop_duplicates(subset=["_cluster_join_key"]), on="_cluster_join_key", how="left")
     cols = list(meta.columns)
-    bc_col = _find_col(cols, ("cell_id", "barcode", "cell_barcode", "cell", "unnamed_0"))
+    bc_col = _find_col(cols, ("cell_id", "cellid", "barcode", "cell_barcode", "cell", "unnamed_0"))
     batch_col = _find_col(cols, ("amp_batch_id", "batch_id", "amp_batch", "batch"), ("amp_batch", "batch"))
-    sample_col, tissue_col = _find_col(cols, ("sample_id", "sample"), ("sample_id",)), _find_col(cols, ("tissue", "origin", "site"), ("tissue",))
+    sample_col, tissue_col = _find_col(cols, ("sample_id", "sampleid", "sample"), ("sample_id",)), _find_col(cols, ("tissue", "origin", "site"), ("tissue",))
     lin_col = _find_col(cols, ("lineage", "major_lineage", "compartment", "cell_type", "sub_lineage"), ("lineage", "cell_type", "annot"))
-    if not (bc_col and batch_col and lin_col):
-        raise ValueError(f"Missing GSE154826 annotation columns (bc={bc_col}, batch={batch_col}, lineage={lin_col}).")
-    b_ser = meta[batch_col].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-    mask = b_ser.isin({b.amp_batch_id for b in batches}).to_numpy(dtype=bool, copy=True)
-    if sample_col is not None:
-        allowed = {(b.amp_batch_id, b.sample_id) for b in batches}
-        mask = mask & np.asarray([p in allowed for p in zip(b_ser, meta[sample_col].astype(str).str.strip().str.replace(r"\.0$", "", regex=True))], dtype=bool)
-    elif tissue_col is not None:
-        mask = mask & meta[tissue_col].astype(str).str.strip().str.lower().str.contains("tumor", na=False).to_numpy(dtype=bool)
+    if not (bc_col and lin_col and (batch_col or sample_col)):
+        raise ValueError(
+            f"Missing GSE154826 annotation columns (bc={bc_col}, batch={batch_col}, sample={sample_col}, "
+            f"lineage={lin_col}; available_columns={cols})."
+        )
+
+    sample_to_batch = {str(b.sample_id): str(b.amp_batch_id) for b in batches}
+    if batch_col is not None:
+        b_ser = meta[batch_col].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        mask = b_ser.isin({b.amp_batch_id for b in batches}).to_numpy(dtype=bool, copy=True)
+        if sample_col is not None:
+            allowed = {(b.amp_batch_id, b.sample_id) for b in batches}
+            s_ser = meta[sample_col].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+            mask = mask & np.asarray([p in allowed for p in zip(b_ser, s_ser)], dtype=bool)
+        elif tissue_col is not None:
+            mask = mask & meta[tissue_col].astype(str).str.strip().str.lower().str.contains("tumor", na=False).to_numpy(dtype=bool)
+    else:
+        assert sample_col is not None
+        s_ser = meta[sample_col].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        b_ser = s_ser.map(sample_to_batch).fillna("")
+        mask = s_ser.isin(sample_to_batch).to_numpy(dtype=bool, copy=True)
+
     out: dict[str, dict[str, str]] = {b.amp_batch_id: {} for b in batches}
     sub = meta.loc[mask]
     for bid, bc, lin in zip(b_ser.loc[mask], sub[bc_col], sub[lin_col]):
@@ -388,8 +436,11 @@ def load_gse243013_gse154826_cohort(
     g15_meta_p = _resolve(g15_dir / "cell_metadata.csv", GSE154826_ANNOTATION_URLS["cell_metadata_csv"], download=download)
     g15_ann_p = _resolve(g15_dir / "annots_list.csv", GSE154826_ANNOTATION_URLS["annots_list_csv"], download=download)
 
+    print(f"[tier3] Loading {COHORT_ID} (gse154826_mode={gse154826_mode}, {len(batches)} baseline batches)...", flush=True)
     g24_meta = parse_gse243013_metadata(meta_p)
     g24_meta = g24_meta.loc[g24_meta["compartment"].isin(CORE_IMMUNE_COMPARTMENTS) & (include_chemo_only_comparator | g24_meta["is_primary_chemo_io"])]
+    n_g24_pts = int(g24_meta["patient_id"].nunique()) if not g24_meta.empty else 0
+    print(f"[tier3] GSE243013 metadata parsed: {len(g24_meta):,} LUSC immune cells across {n_g24_pts} patients.", flush=True)
     rng, max_cells, keep_map, trt_groups = np.random.default_rng(seed), int(cells_per_pseudobulk) * int(max_pseudobulks_per_group), {}, {}
     for (pid, comp), grp in g24_meta.groupby(["patient_id", "compartment"], sort=True):
         rids = grp["cell_row_idx"].to_numpy(dtype=np.int64)
@@ -397,20 +448,23 @@ def load_gse243013_gse154826_cohort(
         trt_groups[(str(pid), str(comp))] = ([keep_map.setdefault(int(r), len(keep_map)) for r in sel.tolist()], int(rids.size), str(grp["treatment_arm"].iloc[0]), bool(grp["is_primary_chemo_io"].iloc[0]), str(grp["response_label"].iloc[0]))
 
     gdf = pd.read_csv(genes_p)
-    if gdf.shape[1] == 1 and len(gdf) == 31830 and re.sub(r"[^a-z0-9]+", "_", str(gdf.columns[0]).strip().lower()).strip("_") not in ("gene", "genes", "gene_name", "symbol", "x", "v1", "feature", "unnamed_0"):
+    if gdf.shape[1] == 1 and len(gdf) == 31830 and re.sub(r"[^a-z0-9]+", "_", str(gdf.columns[0]).strip().lower()).strip("_") not in ("gene", "genes", "gene_name", "genesymbol", "gene_symbol", "symbol", "x", "v1", "feature", "unnamed_0"):
         gdf = pd.read_csv(genes_p, header=None)
-    gcol = gdf.columns[0] if gdf.shape[1] == 1 else (_find_col(list(gdf.columns), ("gene", "gene_name", "symbol", "hgnc_symbol", "feature", "x")) or gdf.columns[-1])
+    gcol = gdf.columns[0] if gdf.shape[1] == 1 else (_find_col(list(gdf.columns), ("gene", "gene_name", "genesymbol", "gene_symbol", "symbol", "hgnc_symbol", "feature", "x")) or gdf.columns[-1])
     g24_genes_raw = [str(x).strip() for x in gdf[gcol].tolist()]
+    print(f"[tier3] Streaming GSE243013 transposed MTX ({len(keep_map):,} sampled cells x {len(g24_genes_raw):,} genes)...", flush=True)
     g24_genes, g24_counts = deduplicate_gene_symbols(g24_genes_raw, stream_gse243013_transposed_mtx_gz(mtx_p, keep_map, n_genes=len(g24_genes_raw)), axis=1, strategy="sum")
+    print(f"[tier3] GSE243013 CSR ready: shape={g24_counts.shape}, nnz={g24_counts.nnz:,}", flush=True)
 
     g15_annots = _parse_gse154826_annotations(g15_meta_p, g15_ann_p, batches)
     loaded: list[tuple[GSE154826BatchSpec, list[str], list[str], sp.csr_matrix]] = []
-    for spec in batches:
+    for b_idx, spec in enumerate(batches, start=1):
         if not (bc_map := g15_annots.get(spec.amp_batch_id, {})):
             continue
         tar_p = g15_dir / f"GSE154826_amp_batch_ID_{spec.amp_batch_id}.tar.gz"
         bpath = next((p for p in (tar_p, g15_dir / f"GSE154826_amp_batch_ID_{spec.amp_batch_id}.h5", g15_dir / f"amp_batch_ID_{spec.amp_batch_id}") if p.exists()), None)
         bcs, genes, mat = load_gse154826_10x_batch(_resolve(tar_p, spec.url, download=download) if bpath is None else bpath, valid_barcodes=set(bc_map))
+        print(f"[tier3] GSE154826 batch {b_idx}/{len(batches)} (amp_batch={spec.amp_batch_id}, pt={spec.patient_id}): {len(bcs):,} immune cells x {len(genes):,} genes", flush=True)
         if bcs and genes:
             loaded.append((spec, bcs, genes, mat))
     if not loaded:

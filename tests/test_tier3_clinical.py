@@ -41,7 +41,9 @@ from cellgemma_lusc.data.tier3_gse207422_gse176021 import (
     stream_gse207422_tsv_gz_to_csr,
 )
 from cellgemma_lusc.data.tier3_gse243013_gse154826 import (
+    _parse_gse154826_annotations,
     build_patient_balanced_baseline,
+    get_gse154826_batches,
     load_gse154826_10x_batch,
     parse_gse243013_metadata,
     stream_gse243013_transposed_mtx_gz,
@@ -262,6 +264,77 @@ def test_gse154826_tarball_appledouble_adt_valid_barcodes_and_balanced_baseline(
     pb_377 = normalize_cellgemma_log1p(np.array([1.0, 1000.0], dtype=np.float32)).reshape(1, -1)
     lin = np.expm1(build_patient_balanced_baseline({"706": pb_706, "377": pb_377}).astype(np.float64))
     assert abs(float(lin.sum()) - TIER3_TARGET_SUM) < 1e-2 and abs(float(lin[0] - lin[1])) < 1e-3
+
+
+def test_live_geo_schemas_gse243013_and_gse154826_prefixed_tar(tmp_path: Path):
+    """Cover exact live GEO column headers: GSE243013 sampleID/cellID/anti-PD1_therapy and GSE154826 cluster_ID->cluster + prefixed tar."""
+    meta_live = tmp_path / "GSE243013_live_schema.csv.gz"
+    pd.DataFrame([
+        {"sampleID": "P100", "cellID": "P100-AAAC-1", "cancer_type": "LUSC", "major_cell_type": "T/NK cell", "anti-PD1_therapy": "Tislelizumab", "chemotherapy": "Carboplatin + Abraxane", "targeted_therapy": "No", "pathological_response": "pCR"},
+        {"sampleID": "P101", "cellID": "P101-AAAG-1", "cancer_type": "LUSC", "major_cell_type": "B cell", "anti-PD1_therapy": "Camrelizumab", "chemotherapy": "Cisplatin + Paclitaxel", "targeted_therapy": "No", "pathological_response": "unknowm"},
+        {"sampleID": "P102", "cellID": "P102-AAAT-1", "cancer_type": "LUSC", "major_cell_type": "Myeloid cell", "anti-PD1_therapy": "No", "chemotherapy": "Carboplatin + Abraxane", "targeted_therapy": "No", "pathological_response": "MPR"},
+        {"sampleID": "P103", "cellID": "P103-AACC-1", "cancer_type": "LUSC", "major_cell_type": "T/NK cell", "anti-PD1_therapy": "Nivolumab/Placebo", "chemotherapy": "Carboplatin + Abraxane", "targeted_therapy": "No", "pathological_response": "pCR"},
+        {"sampleID": "P104", "cellID": "P104-AACG-1", "cancer_type": "LUSC", "major_cell_type": "T/NK cell", "anti-PD1_therapy": "Tislelizumab(C2)", "chemotherapy": "Carboplatin + Abraxane", "targeted_therapy": "Endostar(C1)", "pathological_response": "non-MPR"},
+        {"sampleID": "P105", "cellID": "P105-AACT-1", "cancer_type": "LUSC", "major_cell_type": "T/NK cell", "anti-PD1_therapy": "Camrelizumab", "chemotherapy": "No", "targeted_therapy": "Apatinib", "pathological_response": "MPR"},
+        {"sampleID": "P106", "cellID": "P106-AAGG-1", "cancer_type": "LUAD", "major_cell_type": "T/NK cell", "anti-PD1_therapy": "Pembrolizumab", "chemotherapy": "Carboplatin + Abraxane", "targeted_therapy": "No", "pathological_response": "pCR"},
+    ]).to_csv(meta_live, index=False, compression="gzip")
+
+    parsed = parse_gse243013_metadata(meta_live)
+    assert parsed["patient_id"].tolist() == ["P100", "P101", "P102"]
+    assert parsed["barcode"].tolist() == ["P100-AAAC-1", "P101-AAAG-1", "P102-AAAT-1"]
+    assert parsed["compartment"].tolist() == ["t_nk", "b_plasma", "myeloid"]
+    assert parsed["treatment_arm"].tolist() == ["anti_pd1_chemo", "anti_pd1_chemo", "chemo_only"]
+    assert parsed["is_primary_chemo_io"].tolist() == [True, True, False]
+    assert parsed["response_label"].tolist() == ["pCR", "unknown", "MPR"]
+
+    # Missing-column error must report available_columns for self-diagnosis
+    bad_meta = tmp_path / "bad_meta.csv"
+    pd.DataFrame([{"foo": 1, "cancer_type": "LUSC", "major_cell_type": "T/NK cell"}]).to_csv(bad_meta, index=False)
+    with pytest.raises(ValueError, match="available_columns=.*foo"):
+        parse_gse243013_metadata(bad_meta)
+
+    # GSE154826 live GitHub schema: cell_metadata (cell_ID, sample_ID, cluster_ID) + annots_list (cluster, lineage)
+    cm_path = tmp_path / "cell_metadata.csv"
+    ann_path = tmp_path / "annots_list.csv"
+    pd.DataFrame([
+        {"cell_ID": "315_AAACCTGAGAAACCAT-1", "sample_ID": "315", "cluster_ID": "1"},
+        {"cell_ID": "315_AAACCTGAGAAACCGC-1", "sample_ID": "315", "cluster_ID": "2"},
+        {"cell_ID": "315_AAACCTGAGAAACCTA-1", "sample_ID": "315", "cluster_ID": "3"},
+        {"cell_ID": "315_AAACCTGAGAAACGAG-1", "sample_ID": "315", "cluster_ID": "4"},
+        {"cell_ID": "315_AAACCTGAGAAACGCC-1", "sample_ID": "315", "cluster_ID": "5"},
+        {"cell_ID": "999_AAACCTGAGAAACTGT-1", "sample_ID": "999", "cluster_ID": "1"},  # non-LUSC sample
+    ]).to_csv(cm_path, index=False)
+    pd.DataFrame([
+        {"cluster": 1, "lineage": "T", "sub_lineage": "T_GZMK"},
+        {"cluster": 2, "lineage": "B&plasma", "sub_lineage": "B_naive"},
+        {"cluster": 3, "lineage": "pDC", "sub_lineage": "pDC"},
+        {"cluster": 4, "lineage": "mast", "sub_lineage": "mast"},
+        {"cluster": 5, "lineage": "epi_endo_fibro_doublet", "sub_lineage": ""},
+    ]).to_csv(ann_path, index=False)
+
+    batches = get_gse154826_batches("balanced")
+    ann_map = _parse_gse154826_annotations(cm_path, ann_path, batches)
+    assert ann_map["6"] == {
+        "AAACCTGAGAAACCAT": "t_nk",
+        "AAACCTGAGAAACCGC": "b_plasma",
+        "AAACCTGAGAAACCTA": "myeloid",
+    }
+
+    # Prefixed plain-text tar members matching real GSE154826_amp_batch_ID_6.tar.gz layout
+    pref_tar = tmp_path / "GSE154826_amp_batch_ID_6_prefixed.tar.gz"
+    bcs_plain = "\n".join(["AAACCTGAGAAACCAT-1", "AAACCTGAGAAACCGC-1", "AAACCTGAGAAACCTA-1", "EMPTYDROPLETAAAA-1"]) + "\n"
+    fts_plain = "\n".join(["ENSG1\tCD3D\tGene Expression", "ENSG2\tLYZ\tGene Expression", "ADT1\tCD4\tCustom"]) + "\n"
+    mtx_buf = io.BytesIO()
+    sp_io.mmwrite(mtx_buf, sp.coo_matrix(np.array([[10, 0, 1, 99], [0, 5, 8, 99], [50, 50, 50, 50]], dtype=np.float32)))
+    with tarfile.open(pref_tar, "w:gz") as tf:
+        _add_tar_bytes(tf, "6_patient_377-tumor_377_barcodes.tsv", bcs_plain.encode("ascii"))
+        _add_tar_bytes(tf, "6_patient_377-tumor_377_features.tsv", fts_plain.encode("ascii"))
+        _add_tar_bytes(tf, "6_patient_377-tumor_377_matrix.mtx", mtx_buf.getvalue())
+
+    kept_bcs, kept_genes, csr = load_gse154826_10x_batch(pref_tar, valid_barcodes=set(ann_map["6"]))
+    assert kept_bcs == ["AAACCTGAGAAACCAT-1", "AAACCTGAGAAACCGC-1", "AAACCTGAGAAACCTA-1"]
+    assert kept_genes == ["CD3D", "LYZ"]
+    np.testing.assert_allclose(csr.toarray(), [[10.0, 0.0], [0.0, 5.0], [1.0, 8.0]])
 
 
 # --- 4. GSE176021 traps ---

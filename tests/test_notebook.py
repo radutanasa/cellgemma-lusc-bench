@@ -482,17 +482,30 @@ def test_tier3_notebook_valid_nbformat_tri_phase_guardrails_and_cli_parity():
     ):
         assert token in full_source
 
-    # L4 GPU guard & CPU-phase GPU warning
+    # L4 GPU guard & CPU-phase GPU warning + streaming subprocess helper
     for token in (
         "_require_l4_gpu",
         '"L4" in gpu_name.upper()',
         "total_gib >= 22.0",
         "bf16_ok",
         "_warn_if_gpu_for_cpu_phase",
+        "_run_streaming",
+        "PYTHONUNBUFFERED",
+        "subprocess.Popen",
+        "stderr=subprocess.STDOUT",
+        "CalledProcessError",
         "VLLM_ENABLE_V1_MULTIPROCESSING",
         "/content/hf_cache",
     ):
         assert token in full_source
+
+    code_cells_t3 = dict(_load_code_cells(TIER3_NB_PATH))
+    assert "_run_streaming(prep_cmd" in code_cells_t3[5]
+    assert "_run_streaming(infer_cmd" in code_cells_t3[9]
+    assert "_run_streaming(eval_cmd" in code_cells_t3[11]
+    assert "subprocess.run(prep_cmd" not in code_cells_t3[5]
+    assert "subprocess.run(infer_cmd" not in code_cells_t3[9]
+    assert "subprocess.run(eval_cmd" not in code_cells_t3[11]
 
     # Runtime-unassign reminder & auto-unassign helpers
     for token in (

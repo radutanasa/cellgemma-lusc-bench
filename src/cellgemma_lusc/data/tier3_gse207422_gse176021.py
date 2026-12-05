@@ -258,11 +258,13 @@ def load_gse207422_cohort(
     except FileNotFoundError:
         pass
 
+    print(f"[tier3] Streaming GSE207422 scRNA UMI matrix from {umi_path.name} ...", flush=True)
     with _open_text(umi_path) as fh:
         hdr = [tok.strip().strip("\"'") for tok in fh.readline().rstrip("\r\n").split("\t")]
         first = fh.readline().rstrip("\r\n").split("\t")
     header_cells = hdr if (first and len(first) == len(hdr) + 1) else hdr[1:]
     cell_ids, gene_names, counts_csr = stream_gse207422_tsv_gz_to_csr(umi_path, keep_cell_ids={c for c in header_cells if _match_gse207422_patient(c)})
+    print(f"[tier3] GSE207422 LUSC scRNA loaded: {len(cell_ids):,} cells x {len(gene_names):,} genes", flush=True)
     patient_labels = np.asarray([_match_gse207422_patient(c) or "" for c in cell_ids], dtype=object)
     comp_labels = np.asarray(tc.annotate_broad_compartments(counts_csr, gene_names), dtype=object)
 
@@ -453,13 +455,15 @@ def load_gse176021_cohort(
     per_patient: dict[str, dict[str, list[tuple[list[str], sp.csr_matrix, str]]]] = {pid: {"normal": [], "tumor": []} for pid in GSE176021_LUSC_PATIENTS}
     resp_map, ref_genes = {}, None
 
-    for entry in GSE176021_LUSC_GSMS:
+    print(f"[tier3] Loading GSE176021 CD3+ T-cell leakage control ({len(GSE176021_LUSC_GSMS)} LUSC GSMs)...", flush=True)
+    for g_idx, entry in enumerate(GSE176021_LUSC_GSMS, start=1):
         pid, gsm = str(entry["patient_id"]), str(entry["gsm"])
         resp_map[pid] = str(entry["response_status"])
         sample_dir = extract_base / gsm
         if not (sample_dir.is_dir() and any(sample_dir.rglob("*.mtx*"))):
             extract_tar_skipping_appledouble(_resolve_file(root, "GSE176021", str(entry["filename"]), str(entry["direct_ftp_url"]), download), sample_dir)
         _, genes, mat = load_gse176021_sample_matrix(sample_dir)
+        print(f"[tier3] GSE176021 GSM {g_idx}/{len(GSE176021_LUSC_GSMS)} ({gsm}, {pid}, {entry['source']}): {mat.shape[0]:,} cells x {len(genes):,} genes", flush=True)
         ref_genes = genes if ref_genes is None else ref_genes
         per_patient[pid]["normal" if "normal" in str(entry["source"]).lower() else "tumor"].append((genes, mat, gsm))
 
