@@ -24,6 +24,7 @@ for _candidate in (
 from cellgemma_lusc.data.tier3_clinical import (  # noqa: E402
     DEFAULT_TIER3_COHORTS,
     prepare_tier3_clinical_cohorts,
+    rebuild_tier3_prompts_from_bundles,
 )
 
 
@@ -64,6 +65,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--out-dir",
+        "--output-dir",
+        dest="out_dir",
         type=Path,
         default=Path("data/processed/tier3"),
         help="Output directory for Tier 3 bundles, prompts JSONL, and Gate 5 QC.",
@@ -110,11 +113,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional text or JSON TISCH gene list for Gate 5 vocabulary overlap QC.",
     )
+    parser.add_argument(
+        "--rebuild-prompts-only",
+        action="store_true",
+        help=(
+            "Fast path: load already-saved *_contrasts.npz & *_manifest.csv bundles from "
+            "--out-dir and atomically regenerate outcome-blind tier3_prompts.jsonl in seconds."
+        ),
+    )
+    parser.add_argument(
+        "--include-response-in-prompt",
+        action="store_true",
+        default=False,
+        help="Opt-in ablation ONLY: embed pathological response_label inside prompt text (default: outcome-blind).",
+    )
     return parser
 
 
 def run_prepare_tier3(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute Tier 3 clinical cohort preparation and print a concise Gate 5 summary."""
+    """Execute Tier 3 clinical cohort preparation (or fast prompt rebuild) and print summary."""
+    if bool(getattr(args, "rebuild_prompts_only", False)):
+        print(
+            f"[tier3-prep] --rebuild-prompts-only | out_dir={args.out_dir} | cohorts={args.cohorts}",
+            flush=True,
+        )
+        return rebuild_tier3_prompts_from_bundles(
+            out_dir=args.out_dir,
+            cohorts=args.cohorts,
+            n_samples_per_contrast=int(args.n_samples_per_contrast),
+            include_response_in_prompt=bool(getattr(args, "include_response_in_prompt", False)),
+        )
+
     tisch_vocab = _load_tisch_vocab(args.tisch_vocab_path)
     print(
         f"[tier3-prep] cohorts={args.cohorts} | gse154826_mode={args.gse154826_mode} "
@@ -132,6 +161,7 @@ def run_prepare_tier3(args: argparse.Namespace) -> dict[str, Any]:
         seed=int(args.seed),
         download=not bool(args.no_download),
         tisch_vocab=tisch_vocab,
+        include_response_in_prompt=bool(getattr(args, "include_response_in_prompt", False)),
     )
     qc = summary["gate5_qc_report"]
     status = "PASSED" if summary["gate5_passed"] else "FAILED"

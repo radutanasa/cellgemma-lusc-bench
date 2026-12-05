@@ -471,14 +471,18 @@ def test_tier3_notebook_valid_nbformat_tri_phase_guardrails_and_cli_parity():
     cell_sources = ["".join(cell.get("source", [])) for cell in raw["cells"]]
     full_source = "\n".join(cell_sources)
 
-    # 3-phase RUN_PHASE split
+    # 4-phase RUN_PHASE split (incl. A2_REBUILD_PROMPTS fast prompt rebuild)
     for token in (
-        'VALID_PHASES = ("A_CPU_PREP", "B_L4_INFERENCE", "C_CPU_EVAL", "ALL")',
+        'VALID_PHASES = ("A_CPU_PREP", "A2_REBUILD_PROMPTS", "B_L4_INFERENCE", "C_CPU_EVAL", "ALL")',
         "TIER3_RUN_PHASE",
         "_phase_enabled",
         '"A_CPU_PREP"',
+        '"A2_REBUILD_PROMPTS"',
         '"B_L4_INFERENCE"',
         '"C_CPU_EVAL"',
+        "_rebuild_tier3_prompts_streaming",
+        "--rebuild-prompts-only",
+        "is_prompt_record_outcome_blind",
     ):
         assert token in full_source
 

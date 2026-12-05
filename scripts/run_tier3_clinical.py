@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,8 @@ from cellgemma_lusc.inference.vllm_runner import (  # noqa: E402
 )
 from cellgemma_lusc.prompts.tier3_prompts import (  # noqa: E402
     Tier3PromptRecord,
+    compute_prompt_sha256,
+    is_prompt_record_outcome_blind,
     load_tier3_prompts_jsonl,
 )
 
@@ -71,6 +74,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     parser.add_argument("--resume", dest="resume", action="store_true", default=True, help="Resume JSONL checkpoint.")
     parser.add_argument("--no-resume", dest="resume", action="store_false", help="Overwrite existing JSONL checkpoint.")
+    parser.add_argument(
+        "--allow-non-outcome-blind",
+        action="store_true",
+        default=False,
+        help="Opt-in override to run inference on prompts lacking outcome_blind=True (for explicit ablations only).",
+    )
+    parser.add_argument(
+        "--include-reference-only",
+        action="store_true",
+        default=False,
+        help="Also run GPU inference on reference-only contrasts with n_pseudobulks_treated==0 (skipped by default because Phase C never scores them).",
+    )
     return parser
 
 
@@ -87,8 +102,71 @@ def _cohort_matches(cohort_id: str, allowed: set[str] | None) -> bool:
         return str(cohort_id).strip().lower() in {c.lower() for c in allowed}
 
 
+def _is_reference_only_prompt(rec: Tier3PromptRecord) -> bool:
+    if str(rec.contrast_type).strip().lower() == "pre_tx_bulk_reference":
+        return True
+    n_trt = rec.metadata.get("n_pseudobulks_treated")
+    if n_trt is not None:
+        try:
+            if int(n_trt) <= 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    flags = rec.metadata.get("qc_flags")
+    if isinstance(flags, list) and "pre_tx_bulk_reference_only" in flags:
+        return True
+    if isinstance(flags, str) and "pre_tx_bulk_reference_only" in flags:
+        return True
+    return False
+
+
+def _atomic_write_jsonl(records: Sequence[Mapping[str, Any]], path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+            for rec in records:
+                handle.write(json.dumps(dict(rec), ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _extract_valid_cached_generations_by_hash(
+    paths: Sequence[Path],
+    expected_hashes: set[str],
+    min_repeats: int,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Load cached generations keyed by exact `prompt_sha256`, rejecting stale/mismatched records."""
+    by_hash: dict[str, dict[str, Any]] = {}
+    stale_count = 0
+    for p in paths:
+        if not p.is_file():
+            continue
+        for rec in JsonlCheckpointStore(p).iter_records():
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+            rec_hash = str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
+            gens = rec.get("generations")
+            if not rec_hash or rec_hash not in expected_hashes:
+                stale_count += 1
+                continue
+            if not isinstance(gens, list) or len(gens) < min_repeats:
+                stale_count += 1
+                continue
+            by_hash.setdefault(rec_hash, dict(rec))
+    return by_hash, stale_count
+
+
 def run_phase_inference(args: argparse.Namespace) -> dict[str, Any]:
-    """Phase B (GPU): Run resumable bfloat16 eager vLLM generation on Tier 3 prompts JSONL."""
+    """Phase B (GPU): Run outcome-blind, SHA-256 deduplicated bfloat16 vLLM generation on Tier 3."""
     from huggingface_hub import snapshot_download
 
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -101,51 +179,244 @@ def run_phase_inference(args: argparse.Namespace) -> dict[str, Any]:
     if not records:
         raise ValueError(f"No Tier 3 prompts matched cohorts={args.cohorts} in {prompts_path}.")
 
-    grouped: dict[str, list[Tier3PromptRecord]] = {}
+    # Strict outcome-blind verification before burning any GPU CUs
+    if not bool(getattr(args, "allow_non_outcome_blind", False)):
+        bad_records = [r for r in records if not is_prompt_record_outcome_blind(r)]
+        if bad_records:
+            raise ValueError(
+                f"Refusing Phase B inference: {len(bad_records)}/{len(records)} prompt records in "
+                f"{prompts_path} are NOT outcome-blind (missing metadata.outcome_blind=True or "
+                f"contain response labels; example={bad_records[0].contrast_id!r}). "
+                f"Rebuild outcome-blind prompts first: python scripts/prepare_tier3_clinical.py "
+                f"--out-dir {args.tier3_dir} --rebuild-prompts-only "
+                "(or pass --allow-non-outcome-blind for an explicit ablation)."
+            )
+
+    grouped_all: dict[str, list[Tier3PromptRecord]] = {}
     for rec in records:
-        grouped.setdefault(rec.contrast_id, []).append(rec)
+        grouped_all.setdefault(rec.contrast_id, []).append(rec)
+
+    include_ref = bool(getattr(args, "include_reference_only", False))
+    grouped: dict[str, list[Tier3PromptRecord]] = {}
+    skipped_ref_only: list[str] = []
+    for cid, grp in grouped_all.items():
+        if not include_ref and _is_reference_only_prompt(grp[0]):
+            skipped_ref_only.append(cid)
+            continue
+        grouped[cid] = grp
+
+    if not grouped:
+        raise ValueError(
+            f"Zero scored contrasts remained after skipping {len(skipped_ref_only)} reference-only "
+            f"contrasts in {prompts_path}."
+        )
+
     num_repeats = max(len(g) for g in grouped.values())
-    items = [
-        {
-            "prompt_id": g[0].contrast_id, "prompt": g[0].prompt_text, "contrast_id": g[0].contrast_id,
-            "cohort_id": g[0].cohort_id, "patient_id": g[0].patient_id, "compartment": g[0].compartment,
-            "contrast_type": g[0].contrast_type, "treatment_arm": g[0].treatment_arm,
-            "response_label": g[0].response_label, "is_leakage_control": g[0].is_leakage_control,
-            "is_primary_chemo_io": g[0].is_primary_chemo_io,
-        }
-        for g in grouped.values()
-    ]
+
+    # Exact SHA-256 deduplication by (prompt_text, repeat_count)
+    dedup_groups: dict[str, list[str]] = {}
+    prompt_hash_by_cid: dict[str, str] = {}
+    cohort_scored_counts: dict[str, int] = {}
+    cohort_unique_hashes: dict[str, set[str]] = {}
+    for cid, grp in grouped.items():
+        p_hash = compute_prompt_sha256(grp[0].prompt_text)
+        prompt_hash_by_cid[cid] = p_hash
+        dedup_groups.setdefault(p_hash, []).append(cid)
+        cohort_key = grp[0].cohort_id
+        cohort_scored_counts[cohort_key] = cohort_scored_counts.get(cohort_key, 0) + 1
+        cohort_unique_hashes.setdefault(cohort_key, set()).add(p_hash)
+
+    n_total_contrasts = len(grouped_all)
+    n_scored_contrasts = len(grouped)
+    n_unique_prompts = len(dedup_groups)
+    print(
+        f"[tier3-infer] Pre-inference summary: total={n_total_contrasts} contrasts | "
+        f"reference-only skipped={len(skipped_ref_only)} | scored={n_scored_contrasts} | "
+        f"unique after SHA-256 dedup={n_unique_prompts}",
+        flush=True,
+    )
+    print(
+        f"[tier3-infer] GPU generations: {n_unique_prompts} unique x {num_repeats} = "
+        f"{n_unique_prompts * num_repeats} (vs {n_scored_contrasts * num_repeats} un-deduped; "
+        f"saved {(n_scored_contrasts - n_unique_prompts) * num_repeats} generations)",
+        flush=True,
+    )
+    for cohort_key in sorted(cohort_scored_counts):
+        print(
+            f"  - {cohort_key}: {cohort_scored_counts[cohort_key]} scored contrasts -> "
+            f"{len(cohort_unique_hashes[cohort_key])} unique prompts",
+            flush=True,
+        )
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "tier3_generations.jsonl"
-    if not args.resume and ckpt_path.exists():
-        ckpt_path.unlink()
+    unique_ckpt_path = out_dir / "tier3_unique_generations.jsonl"
+    if not args.resume:
+        for p in (ckpt_path, unique_ckpt_path):
+            if p.exists():
+                p.unlink()
 
-    hf_token = os.environ.get("HF_TOKEN") or None
-    local_model_dir = snapshot_download(repo_id=args.model_id, cache_dir=str(args.hf_cache_dir), token=hf_token)
-    vllm_cfg = VLLMGenerationConfig(
-        model_id=args.model_id, model_path=str(local_model_dir), dtype="bfloat16",
-        temperature=float(args.temperature), top_p=float(args.top_p), max_new_tokens=int(args.max_new_tokens),
-        num_repeats=int(num_repeats), enable_prefix_caching=True, gpu_memory_utilization=0.90,
-        max_model_len=14336, max_num_batched_tokens=4096, max_num_seqs=16, enforce_eager=True,
-        cudagraph_only=resolve_vllm_cudagraph_only(default=False), disable_cutedsl_warmup=True,
-        disable_v1_multiprocessing=True, chunk_size=4, download_dir=str(args.hf_cache_dir), seed=int(args.seed),
-    )
-    print(f"[tier3-infer] {len(items)} contrasts x {num_repeats} samples -> {ckpt_path}", flush=True)
-    runner = VLLMCellGemmaRunner(vllm_cfg)
-    try:
-        completed = runner.run(items, checkpoint_path=ckpt_path)
-    finally:
-        runner.close()
+    expected_hashes = set(dedup_groups.keys())
+    cached_by_hash: dict[str, dict[str, Any]] = {}
+    if args.resume:
+        cached_by_hash, stale_count = _extract_valid_cached_generations_by_hash(
+            (unique_ckpt_path, ckpt_path),
+            expected_hashes=expected_hashes,
+            min_repeats=num_repeats,
+        )
+        if stale_count > 0:
+            print(
+                f"[tier3-infer] Ignored {stale_count} stale/mismatched cached generation record(s) "
+                "(missing or mismatched prompt_sha256).",
+                flush=True,
+            )
+            if unique_ckpt_path.exists():
+                valid_unique_rows = [
+                    {**rec, "prompt_id": f"dedup_{h[:16]}", "prompt_sha256": h}
+                    for h, rec in cached_by_hash.items()
+                ]
+                _atomic_write_jsonl(valid_unique_rows, unique_ckpt_path)
+
+    pending_unique_items: list[dict[str, Any]] = []
+    for p_hash, cids in dedup_groups.items():
+        if p_hash in cached_by_hash:
+            continue
+        rep = grouped[cids[0]][0]
+        pending_unique_items.append(
+            {
+                "prompt_id": f"dedup_{p_hash[:16]}",
+                "prompt": rep.prompt_text,
+                "prompt_sha256": p_hash,
+                "contrast_id": rep.contrast_id,
+                "cohort_id": rep.cohort_id,
+                "patient_id": rep.patient_id,
+                "compartment": rep.compartment,
+                "contrast_type": rep.contrast_type,
+                "treatment_arm": rep.treatment_arm,
+                "is_leakage_control": rep.is_leakage_control,
+                "is_primary_chemo_io": rep.is_primary_chemo_io,
+                "outcome_blind": is_prompt_record_outcome_blind(rep),
+                "dedup_group_size": len(cids),
+            }
+        )
+
+    if pending_unique_items:
+        hf_token = os.environ.get("HF_TOKEN") or None
+        local_model_dir = snapshot_download(
+            repo_id=args.model_id, cache_dir=str(args.hf_cache_dir), token=hf_token
+        )
+        vllm_cfg = VLLMGenerationConfig(
+            model_id=args.model_id,
+            model_path=str(local_model_dir),
+            dtype="bfloat16",
+            temperature=float(args.temperature),
+            top_p=float(args.top_p),
+            max_new_tokens=int(args.max_new_tokens),
+            num_repeats=int(num_repeats),
+            enable_prefix_caching=True,
+            gpu_memory_utilization=0.90,
+            max_model_len=14336,
+            max_num_batched_tokens=4096,
+            max_num_seqs=16,
+            enforce_eager=True,
+            cudagraph_only=resolve_vllm_cudagraph_only(default=False),
+            disable_cutedsl_warmup=True,
+            disable_v1_multiprocessing=True,
+            chunk_size=4,
+            download_dir=str(args.hf_cache_dir),
+            seed=int(args.seed),
+        )
+        print(
+            f"[tier3-infer] Running vLLM on {len(pending_unique_items)} pending unique prompts "
+            f"(cached={len(cached_by_hash)}/{n_unique_prompts}) x {num_repeats} repeats -> {unique_ckpt_path}",
+            flush=True,
+        )
+        runner = VLLMCellGemmaRunner(vllm_cfg)
+        try:
+            newly_completed = runner.run(pending_unique_items, checkpoint_path=unique_ckpt_path)
+        finally:
+            runner.close()
+        completed_recs = (
+            list(newly_completed.values())
+            if isinstance(newly_completed, Mapping)
+            else list(newly_completed)
+        )
+        for rec in completed_recs:
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+            h = str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
+            if h:
+                cached_by_hash[h] = dict(rec)
+    else:
+        print(
+            f"[tier3-infer] All {n_unique_prompts} unique prompts already cached with matching SHA-256; "
+            "skipping vLLM and fanning out directly.",
+            flush=True,
+        )
+
+    # Fan out unique prompt generations to every matching scored contrast_id atomically
+    fanned_out: list[dict[str, Any]] = []
+    for cid, grp in grouped.items():
+        p_hash = prompt_hash_by_cid[cid]
+        gen_rec = cached_by_hash.get(p_hash)
+        if gen_rec is None:
+            continue
+        rep = grp[0]
+        gens = list(gen_rec.get("generations", []))
+        truncs = list(gen_rec.get("is_truncated", [False] * len(gens)))
+        toks = list(gen_rec.get("generated_tokens", []))
+        group_cids = dedup_groups[p_hash]
+        fanned_out.append(
+            {
+                "prompt_id": cid,
+                "contrast_id": cid,
+                "prompt_sha256": p_hash,
+                "dedup_representative_contrast_id": group_cids[0],
+                "generations": gens,
+                "generated_tokens": toks,
+                "is_truncated": truncs,
+                "metadata": {
+                    "contrast_id": cid,
+                    "cohort_id": rep.cohort_id,
+                    "patient_id": rep.patient_id,
+                    "compartment": rep.compartment,
+                    "contrast_type": rep.contrast_type,
+                    "treatment_arm": rep.treatment_arm,
+                    "response_label": rep.response_label,
+                    "is_leakage_control": rep.is_leakage_control,
+                    "is_primary_chemo_io": rep.is_primary_chemo_io,
+                    "outcome_blind": is_prompt_record_outcome_blind(rep),
+                    "prompt_sha256": p_hash,
+                    "dedup_group_size": len(group_cids),
+                },
+            }
+        )
+    _atomic_write_jsonl(fanned_out, ckpt_path)
 
     summary = {
-        "phase": "inference", "model_id": args.model_id, "prompts_jsonl": str(prompts_path),
-        "generations_jsonl": str(ckpt_path), "n_contrasts": len(items),
-        "num_repeats": num_repeats, "n_completed": len(completed),
+        "phase": "inference",
+        "model_id": args.model_id,
+        "prompts_jsonl": str(prompts_path),
+        "generations_jsonl": str(ckpt_path),
+        "unique_generations_jsonl": str(unique_ckpt_path),
+        "outcome_blind_enforced": not bool(getattr(args, "allow_non_outcome_blind", False)),
+        "n_contrasts_total": n_total_contrasts,
+        "n_reference_only_skipped": len(skipped_ref_only),
+        "n_contrasts": n_scored_contrasts,
+        "n_unique_prompts": n_unique_prompts,
+        "n_unique_pending_run": len(pending_unique_items),
+        "unique_prompts_by_cohort": {k: len(v) for k, v in sorted(cohort_unique_hashes.items())},
+        "num_repeats": num_repeats,
+        "n_gpu_generations_total": n_unique_prompts * num_repeats,
+        "n_gpu_generations_saved_by_dedup": (n_scored_contrasts - n_unique_prompts) * num_repeats,
+        "n_completed": len(fanned_out),
     }
     atomic_write_json(out_dir / "tier3_inference_summary.json", summary)
-    print(f"[tier3-infer] Completed {len(completed)}/{len(items)} contrasts -> {ckpt_path}", flush=True)
+    print(
+        f"[tier3-infer] Fanned out {len(fanned_out)}/{n_scored_contrasts} contrasts "
+        f"(from {n_unique_prompts} unique prompts) -> {ckpt_path}",
+        flush=True,
+    )
     return summary
 
 

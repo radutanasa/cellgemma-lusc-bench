@@ -58,6 +58,8 @@ from cellgemma_lusc.evaluation.tier3_clinical_eval import (
 )
 from cellgemma_lusc.prompts.tier3_prompts import (
     build_tier3_prompt_records,
+    compute_prompt_sha256,
+    is_prompt_record_outcome_blind,
     load_tier3_prompts_jsonl,
     save_tier3_prompts_jsonl,
 )
@@ -526,3 +528,187 @@ def test_responder_separation_multi_decoder_and_run_phase_eval_parity(tmp_path: 
     assert cli_rep["delta_leak_by_decoder"]["tisch"]["compartment"] == "t_nk"
     assert cli_rep["delta_leak_by_decoder"]["tisch"]["n_leakage_contrasts"] == 2
     assert cli_rep["delta_leak_by_decoder"]["tisch"]["n_unseen_t_cell_contrasts"] == 4
+
+
+def test_tier3_prompts_outcome_blind_default_and_opt_in_ablation():
+    genes = ["CD3D", "NKG7", "LYZ", "KRT5"]
+    shared_ctrl = normalize_cellgemma_log1p(np.array([40.0, 30.0, 20.0, 10.0], dtype=np.float32))
+    expr = np.stack([shared_ctrl, shared_ctrl], axis=0)
+    rows = [
+        {"contrast_id": "G24_P1_t_nk", "cohort_id": "GSE243013_vs_GSE154826", "patient_id": "P1", "compartment": "t_nk", "contrast_type": "cross_cohort", "treatment_arm": "anti_pd1_chemo", "response_label": "pCR"},
+        {"contrast_id": "G24_P2_t_nk", "cohort_id": "GSE243013_vs_GSE154826", "patient_id": "P2", "compartment": "t_nk", "contrast_type": "cross_cohort", "treatment_arm": "anti_pd1_chemo", "response_label": "non-MPR"},
+    ]
+
+    blind = build_tier3_prompt_records(rows, expr, genes, n_samples_per_contrast=2, top_k_genes=4)
+    by_cid = {r.contrast_id: r for r in blind}
+    assert by_cid["G24_P1_t_nk"].prompt_text == by_cid["G24_P2_t_nk"].prompt_text
+    assert by_cid["G24_P1_t_nk"].metadata["prompt_sha256"] == by_cid["G24_P2_t_nk"].metadata["prompt_sha256"]
+    assert by_cid["G24_P1_t_nk"].response_label == "pCR"
+    assert by_cid["G24_P2_t_nk"].response_label == "non-MPR"
+    for r in blind:
+        assert r.metadata["outcome_blind"] is True
+        assert is_prompt_record_outcome_blind(r) is True
+        low = r.prompt_text.lower()
+        for forbidden in ("pcr", "mpr", "nmpr", "non-mpr", "in patients with", "responder"):
+            assert forbidden not in low
+
+    # Opt-in ablation embeds response_label and marks outcome_blind=False
+    cond = build_tier3_prompt_records(
+        rows, expr, genes, n_samples_per_contrast=1, top_k_genes=4, include_response_in_prompt=True
+    )
+    assert cond[0].prompt_text != cond[1].prompt_text
+    assert "pCR" in cond[0].prompt_text and "non-MPR" in cond[1].prompt_text
+    assert all(r.metadata["outcome_blind"] is False and not is_prompt_record_outcome_blind(r) for r in cond)
+
+
+def test_responder_separation_zero_variance_guard_vs_varying_preds():
+    rng = np.random.default_rng(7)
+    sig = np.array([1, 1, 1, 0.5, 0.5, -0.5, -0.5, -1, -1, -1], dtype=np.float32)
+    obs = np.stack([1.2 * sig, 0.9 * sig, -1.0 * sig, -0.8 * sig], axis=0)
+    manifest = [
+        {"contrast_id": "C1", "cohort_id": "GSE243013_vs_GSE154826", "patient_id": "P1", "compartment": "t_nk", "treatment_arm": "anti_pd1_chemo", "response_label": "pCR", "is_leakage_control": False, "is_primary_chemo_io": True},
+        {"contrast_id": "C2", "cohort_id": "GSE243013_vs_GSE154826", "patient_id": "P2", "compartment": "t_nk", "treatment_arm": "anti_pd1_chemo", "response_label": "MPR", "is_leakage_control": False, "is_primary_chemo_io": True},
+        {"contrast_id": "C3", "cohort_id": "GSE243013_vs_GSE154826", "patient_id": "P3", "compartment": "t_nk", "treatment_arm": "anti_pd1_chemo", "response_label": "non-MPR", "is_leakage_control": False, "is_primary_chemo_io": True},
+        {"contrast_id": "C4", "cohort_id": "GSE243013_vs_GSE154826", "patient_id": "P4", "compartment": "t_nk", "treatment_arm": "anti_pd1_chemo", "response_label": "NMPR", "is_leakage_control": False, "is_primary_chemo_io": True},
+    ]
+
+    # Identical predicted delta across all 4 patients -> AUROC & Cohen's d MUST be NaN (never spurious!)
+    const_pred = np.tile(0.5 * sig, (4, 1))
+    ms_const = [
+        Tier3ContrastMetrics(m["contrast_id"], m["cohort_id"], m["patient_id"], m["compartment"], m["treatment_arm"], m["response_label"], False, True, "tisch", 0.5 if i < 2 else -0.5, 0.5, 0.8, 0.1, 5, 0.0)
+        for i, m in enumerate(manifest)
+    ]
+    res_const = compute_responder_separation(ms_const, const_pred, obs, manifest, decoder_name="tisch")
+    assert len(res_const) == 1
+    assert res_const[0].predictions_identical is True
+    assert np.isnan(res_const[0].auroc_pred_vs_obs)
+    assert np.isnan(res_const[0].cohens_d_response_signature)
+    assert res_const[0].mean_pearson_responders == pytest.approx(0.5)
+    assert res_const[0].mean_pearson_non_responders == pytest.approx(-0.5)
+    assert res_const[0].n_responders == 2 and res_const[0].n_non_responders == 2
+
+    # Varying per-patient predictions -> real finite AUROC & Cohen's d
+    var_pred = obs * 0.85 + rng.normal(0.0, 0.08, size=obs.shape).astype(np.float32)
+    res_var = compute_responder_separation(ms_const, var_pred, obs, manifest, decoder_name="tisch")
+    assert res_var[0].predictions_identical is False
+    assert res_var[0].auroc_pred_vs_obs == pytest.approx(1.0)
+    assert np.isfinite(res_var[0].cohens_d_response_signature) and res_var[0].cohens_d_response_signature > 1.0
+
+
+def test_prepare_tier3_rebuild_prompts_only_and_phase_b_sha256_dedup_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    prep_mod = _load_script("prepare_tier3_clinical.py")
+    run_mod = _load_script("run_tier3_clinical.py")
+
+    tier3_dir = tmp_path / "processed"
+    out_dir = tmp_path / "results"
+    genes = ["CD3D", "NKG7", "LYZ", "KRT5", "MS4A1", "TP53"]
+    ctrl_shared = normalize_cellgemma_log1p(np.array([50, 30, 10, 5, 4, 1], dtype=np.float32))
+    ctrl_leak = normalize_cellgemma_log1p(np.array([10, 40, 20, 15, 10, 5], dtype=np.float32))
+    ctrl_bulk = normalize_cellgemma_log1p(np.array([5, 5, 10, 60, 10, 10], dtype=np.float32))
+
+    # Save 3 bundles: GSE243013_vs_GSE154826 (3 pts sharing identical baseline), GSE207422 (1 scRNA + 1 bulk_lusc ref-only), GSE176021 (1 pt)
+    g24_recs = [
+        Tier3ContrastRecord("G24_P1_t_nk", "GSE243013_vs_GSE154826", "P1", "t_nk", "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "pCR", "10x", 100, 100, 5, 5, False, True),
+        Tier3ContrastRecord("G24_P2_t_nk", "GSE243013_vs_GSE154826", "P2", "t_nk", "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "non-MPR", "10x", 100, 100, 5, 5, False, True),
+        Tier3ContrastRecord("G24_P3_t_nk", "GSE243013_vs_GSE154826", "P3", "t_nk", "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "MPR", "10x", 100, 100, 5, 5, False, True),
+    ]
+    g24_ctrl = np.tile(ctrl_shared, (3, 1))
+    save_tier3_bundle(Tier3CohortBundle("GSE243013_vs_GSE154826", genes, g24_ctrl, g24_ctrl, np.zeros_like(g24_ctrl), g24_recs), tier3_dir)
+
+    g20_recs = [
+        Tier3ContrastRecord("GSE207422_P03_t_nk_pre_vs_post", "GSE207422", "P03", "t_nk", "unpaired_pre_vs_post_chemo_io", "Toripalimab+Carboplatin+Gemcitabine", "MPR", "BD_Rhapsody", 40, 50, 2, 2, False, True),
+        Tier3ContrastRecord("GSE207422_P07_bulk_lusc_pre_tx_ref", "GSE207422", "P07", "bulk_lusc", "pre_tx_bulk_reference", "Toripalimab+Carboplatin+Gemcitabine", "NMPR", "bulk_RNAseq", 1, 0, 1, 0, False, False, qc_flags=["pre_tx_bulk_reference_only"]),
+    ]
+    g20_ctrl = np.stack([ctrl_shared, ctrl_bulk], axis=0)
+    save_tier3_bundle(Tier3CohortBundle("GSE207422", genes, g20_ctrl, g20_ctrl, np.zeros_like(g20_ctrl), g20_recs), tier3_dir)
+
+    g17_recs = [
+        Tier3ContrastRecord("GSE176021_MD01_t_nk", "GSE176021", "MD01-005", "t_nk", "normal_lung_to_tumor_pd1", "Nivolumab", "MPR", "10x", 40, 40, 2, 2, True, False),
+    ]
+    g17_ctrl = ctrl_leak.reshape(1, -1)
+    save_tier3_bundle(Tier3CohortBundle("GSE176021", genes, g17_ctrl, g17_ctrl, np.zeros_like(g17_ctrl), g17_recs), tier3_dir)
+
+    # 1. Seed a stale NON-outcome-blind tier3_prompts.jsonl -> Phase B must refuse loudly!
+    stale_prompts = build_tier3_prompt_records(
+        g24_recs, g24_ctrl, genes, n_samples_per_contrast=2, include_response_in_prompt=True
+    )
+    save_tier3_prompts_jsonl(stale_prompts, tier3_dir / "tier3_prompts.jsonl")
+    with pytest.raises(ValueError, match="rebuild-prompts-only"):
+        run_mod.run_phase_inference(
+            run_mod.build_arg_parser().parse_args([
+                "--phase", "inference", "--tier3-dir", str(tier3_dir), "--out-dir", str(out_dir),
+            ])
+        )
+
+    # 2. Run --rebuild-prompts-only -> regenerates outcome-blind prompts in seconds with exact dedup counts
+    rebuild_args = prep_mod.build_arg_parser().parse_args([
+        "--out-dir", str(tier3_dir), "--n-samples-per-contrast", "2", "--rebuild-prompts-only",
+    ])
+    rebuild_summary = prep_mod.run_prepare_tier3(rebuild_args)
+    assert rebuild_summary["outcome_blind"] is True
+    assert rebuild_summary["n_contrasts"] == 6
+    assert rebuild_summary["n_contrasts_scored"] == 5
+    assert rebuild_summary["n_reference_only"] == 1
+    assert rebuild_summary["n_unique_prompts_scored"] == 3  # 1 (G24x3) + 1 (G20 scRNA) + 1 (G17)
+    rebuilt_prompts = load_tier3_prompts_jsonl(tier3_dir / "tier3_prompts.jsonl")
+    assert all(is_prompt_record_outcome_blind(r) for r in rebuilt_prompts)
+
+    # 3. Mock vLLM runner & snapshot_download -> verify exact SHA-256 dedup, ref-only skip, fan-out & resume
+    runner_calls: list[list[dict]] = []
+
+    class _FakeRunner:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def run(self, items, checkpoint_path):
+            runner_calls.append(list(items))
+            store = JsonlCheckpointStore(checkpoint_path)
+            for it in items:
+                meta = {k: v for k, v in it.items() if k not in ("prompt_id", "prompt")}
+                store.append({
+                    "prompt_id": it["prompt_id"],
+                    "generations": [f"+CD3D -KRT5 #{it['prompt_sha256'][:6]}", f"+NKG7 -LYZ #{it['prompt_sha256'][:6]}"],
+                    "generated_tokens": [4, 4],
+                    "is_truncated": [False, False],
+                    "metadata": meta,
+                })
+            return store.load_by_prompt_id()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_mod, "VLLMCellGemmaRunner", _FakeRunner)
+    import huggingface_hub
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kw: str(tmp_path / "fake_model"))
+
+    # Seed a stale generation with wrong SHA-256 to prove leakage-safe resume rejects it
+    JsonlCheckpointStore(out_dir / "tier3_generations.jsonl").append({
+        "prompt_id": "G24_P1_t_nk", "contrast_id": "G24_P1_t_nk", "prompt_sha256": "deadbeef",
+        "generations": ["STALE_LEAK", "STALE_LEAK"], "is_truncated": [False, False],
+    })
+
+    infer_args = run_mod.build_arg_parser().parse_args([
+        "--phase", "inference", "--tier3-dir", str(tier3_dir), "--out-dir", str(out_dir), "--resume",
+    ])
+    inf_summary = run_mod.run_phase_inference(infer_args)
+    assert len(runner_calls) == 1
+    assert len(runner_calls[0]) == 3  # ONLY 3 unique prompts (not 5 scored or 6 total!)
+    assert inf_summary["n_reference_only_skipped"] == 1
+    assert inf_summary["n_unique_prompts"] == 3
+    assert inf_summary["n_completed"] == 5
+
+    # Verify fan-out wrote all 5 scored contrasts with matching SHA-256 and identical generations for P1/P2/P3
+    gen_recs = {r["contrast_id"]: r for r in JsonlCheckpointStore(out_dir / "tier3_generations.jsonl").iter_records()}
+    assert set(gen_recs.keys()) == {"G24_P1_t_nk", "G24_P2_t_nk", "G24_P3_t_nk", "GSE207422_P03_t_nk_pre_vs_post", "GSE176021_MD01_t_nk"}
+    assert "GSE207422_P07_bulk_lusc_pre_tx_ref" not in gen_recs
+    assert gen_recs["G24_P1_t_nk"]["generations"] == gen_recs["G24_P2_t_nk"]["generations"] == gen_recs["G24_P3_t_nk"]["generations"]
+    assert gen_recs["G24_P1_t_nk"]["generations"][0] != "STALE_LEAK"
+    assert gen_recs["G24_P1_t_nk"]["prompt_sha256"] == compute_prompt_sha256(
+        next(r.prompt_text for r in rebuilt_prompts if r.contrast_id == "G24_P1_t_nk")
+    )
+
+    # 4. Re-running with --resume when all SHA-256 match executes ZERO new vLLM calls
+    inf_summary2 = run_mod.run_phase_inference(infer_args)
+    assert len(runner_calls) == 1  # unchanged!
+    assert inf_summary2["n_unique_pending_run"] == 0
+    assert inf_summary2["n_completed"] == 5

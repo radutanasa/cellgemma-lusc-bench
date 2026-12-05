@@ -81,6 +81,7 @@ class ResponderSeparationSummary:
     mean_pearson_non_responders: float
     cohens_d_response_signature: float
     chemo_only_mean_pearson: float | None
+    predictions_identical: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -304,25 +305,36 @@ def _score_responder_group(
     resp = [(m, i) for m, i in items if _classify_response_label(m.response_label) is True]
     non = [(m, i) for m, i in items if _classify_response_label(m.response_label) is False]
     n_r, n_nr = len(resp), len(non)
+    predictions_identical = False
     if n_r >= 1 and n_nr >= 1:
-        r_obs = np.nan_to_num(obs[[i for _, i in resp]], nan=0.0, posinf=0.0, neginf=0.0)
-        nr_obs = np.nan_to_num(obs[[i for _, i in non]], nan=0.0, posinf=0.0, neginf=0.0)
-        sum_r, sum_nr = np.sum(r_obs, axis=0), np.sum(nr_obs, axis=0)
-        # Leave-one-out observed signature prevents patient i's own delta from entering its scoring axis
-        r_sc = [
-            cosine_delta(
-                np.nan_to_num(preds[idx], nan=0.0, posinf=0.0, neginf=0.0),
-                ((sum_r - r_obs[k]) / (n_r - 1) if n_r >= 2 else sum_r / n_r) - sum_nr / n_nr,
-            ) for k, (_, idx) in enumerate(resp)
-        ]
-        nr_sc = [
-            cosine_delta(
-                np.nan_to_num(preds[idx], nan=0.0, posinf=0.0, neginf=0.0),
-                sum_r / n_r - ((sum_nr - nr_obs[k]) / (n_nr - 1) if n_nr >= 2 else sum_nr / n_nr),
-            ) for k, (_, idx) in enumerate(non)
-        ]
-        auroc = binary_roc_auc(np.array([True] * n_r + [False] * n_nr, dtype=bool), np.array(r_sc + nr_sc))
-        cohens_d = _cohens_d(r_sc, nr_sc)
+        all_idxs = [i for _, i in resp] + [i for _, i in non]
+        group_preds = np.nan_to_num(preds[all_idxs], nan=0.0, posinf=0.0, neginf=0.0)
+        max_ptp = float(np.max(np.ptp(group_preds, axis=0))) if group_preds.shape[0] >= 2 else 0.0
+        if max_ptp <= 1e-12:
+            # Shared-baseline outcome-blind cohort (e.g. GSE243013_vs_GSE154826): every patient
+            # has an identical predicted delta vector, so LOO observed-axis variation would produce
+            # a spurious non-chance AUROC / Cohen's d. Report NaN honestly.
+            predictions_identical = True
+            auroc = cohens_d = float("nan")
+        else:
+            r_obs = np.nan_to_num(obs[[i for _, i in resp]], nan=0.0, posinf=0.0, neginf=0.0)
+            nr_obs = np.nan_to_num(obs[[i for _, i in non]], nan=0.0, posinf=0.0, neginf=0.0)
+            sum_r, sum_nr = np.sum(r_obs, axis=0), np.sum(nr_obs, axis=0)
+            # Leave-one-out observed signature prevents patient i's own delta from entering its scoring axis
+            r_sc = [
+                cosine_delta(
+                    np.nan_to_num(preds[idx], nan=0.0, posinf=0.0, neginf=0.0),
+                    ((sum_r - r_obs[k]) / (n_r - 1) if n_r >= 2 else sum_r / n_r) - sum_nr / n_nr,
+                ) for k, (_, idx) in enumerate(resp)
+            ]
+            nr_sc = [
+                cosine_delta(
+                    np.nan_to_num(preds[idx], nan=0.0, posinf=0.0, neginf=0.0),
+                    sum_r / n_r - ((sum_nr - nr_obs[k]) / (n_nr - 1) if n_nr >= 2 else sum_nr / n_nr),
+                ) for k, (_, idx) in enumerate(non)
+            ]
+            auroc = binary_roc_auc(np.array([True] * n_r + [False] * n_nr, dtype=bool), np.array(r_sc + nr_sc))
+            cohens_d = _cohens_d(r_sc, nr_sc)
     else:
         auroc = cohens_d = float("nan")
     return ResponderSeparationSummary(
@@ -331,6 +343,7 @@ def _score_responder_group(
         mean_pearson_responders=_finite_mean([m.pearson_delta for m, _ in resp]),
         mean_pearson_non_responders=_finite_mean([m.pearson_delta for m, _ in non]),
         cohens_d_response_signature=cohens_d, chemo_only_mean_pearson=chemo_only_mean_pearson,
+        predictions_identical=predictions_identical,
     )
 
 

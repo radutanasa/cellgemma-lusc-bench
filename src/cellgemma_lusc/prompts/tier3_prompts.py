@@ -13,9 +13,11 @@ Builds CellGemma clinical/TISCH prompts for Week 5 clinical evaluation cohorts u
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
@@ -130,14 +132,49 @@ def is_primary_chemo_io_arm(cohort_id: str, treatment_arm: str) -> bool:
     return any(t in arm for t in ("chemo_io", "io_chemo", "pd1", "pd-1", "combo", "chemo+io"))
 
 
+_OUTCOME_LEAK_RE = re.compile(
+    r"(?:\bin patients with\b|pathologic(?:al)?\s+(?:complete|major|non-major|non-)?\s*response|"
+    r"\b(?:pcr|mpr|nmpr|non-mpr)\b|pathologic\s+(?:non-)?responder)",
+    re.IGNORECASE,
+)
+
+
+def compute_prompt_sha256(prompt_text: str) -> str:
+    """Return deterministic SHA-256 hex digest of an exact formatted Tier 3 prompt string."""
+    return hashlib.sha256(str(prompt_text).encode("utf-8")).hexdigest()
+
+
+def is_prompt_record_outcome_blind(record: Tier3PromptRecord) -> bool:
+    """Return True iff `record` is explicitly tagged `outcome_blind=True` and free of outcome text."""
+    if record.metadata.get("outcome_blind") is not True:
+        return False
+    return _OUTCOME_LEAK_RE.search(str(record.prompt_text)) is None
+
+
 def format_clinical_perturbation_description(
-    cohort_id: str, compartment: str, treatment_arm: str, response_label: str, contrast_type: str,
+    cohort_id: str,
+    compartment: str,
+    treatment_arm: str,
+    response_label: str,
+    contrast_type: str,
+    *,
+    include_response_in_prompt: bool = False,
 ) -> str:
-    """Format a concise, biologically accurate clinical perturbation description for CellGemma."""
+    """Format a concise, biologically accurate clinical perturbation description for CellGemma.
+
+    Strictly outcome-blind by default (`include_response_in_prompt=False`): never embeds
+    `response_label` (`pCR`, `MPR`, `non-MPR`, `NMPR`, responder/non-responder wording) in
+    the prompt text. Set `include_response_in_prompt=True` only for explicit response-conditioned
+    ablations.
+    """
     cohort_clean, cohort_upper = str(cohort_id or "").strip(), str(cohort_id or "").strip().upper()
     comp_key, arm_key = _norm_key(compartment), _norm_key(treatment_arm)
     resp_key, contrast_key = _norm_key(response_label), _norm_key(contrast_type)
     comp_default = _COMPARTMENTS.get(comp_key, f"{comp_key.replace('_', ' ')} compartment")
+
+    # Never leak outcome stratification phrasing from contrast_type when outcome-blind
+    if not include_response_in_prompt and contrast_key in ("mpr_vs_nmpr", "response_stratified"):
+        contrast_key = "pre_vs_post"
 
     if is_leakage_control_cohort(cohort_clean):
         regimen = "Neoadjuvant nivolumab (anti-PD-1) immunotherapy"
@@ -162,9 +199,12 @@ def format_clinical_perturbation_description(
         disease_ctx, comp_phrase = f"lung squamous cell carcinoma ({cohort_clean or 'LUSC'})", comp_default
         contrast_phrase = _CONTRASTS.get(contrast_key, contrast_key.replace("_", " "))
 
-    resp_phrase = _RESPONSES.get(resp_key)
-    if resp_phrase is None and resp_key not in ("", "all", "pooled", "none", "na", "n/a", "unknown"):
-        resp_phrase = str(response_label).strip()
+    resp_phrase: str | None = None
+    if include_response_in_prompt:
+        resp_phrase = _RESPONSES.get(resp_key)
+        if resp_phrase is None and resp_key not in ("", "all", "pooled", "none", "na", "n/a", "unknown"):
+            resp_phrase = str(response_label).strip()
+
     parts = [f"Treatment: {regimen} in {disease_ctx}, {comp_phrase}."]
     if contrast_phrase and resp_phrase:
         parts.append(f"Clinical context: {contrast_phrase} in patients with {resp_phrase}.")
@@ -178,11 +218,19 @@ def build_tier3_prompt(
     cohort_id: str, compartment: str, treatment_arm: str, response_label: str, contrast_type: str,
     top_k_genes: int = 1000, prior_mode: str = "unconditioned",
     baseline_expr: Sequence[float] | np.ndarray | None = None,
-    wrap_turn: bool = True, extra_context: str | None = None, **kwargs: Any,
+    wrap_turn: bool = True, extra_context: str | None = None,
+    include_response_in_prompt: bool = False, **kwargs: Any,
 ) -> str:
     """Build a CellGemma clinical prompt reusing `builder.py` gene-rank serialization and turn tokens."""
     builder_prior_mode = normalize_prior_mode(prior_mode)
-    pert_text = format_clinical_perturbation_description(cohort_id, compartment, treatment_arm, response_label, contrast_type)
+    pert_text = format_clinical_perturbation_description(
+        cohort_id,
+        compartment,
+        treatment_arm,
+        response_label,
+        contrast_type,
+        include_response_in_prompt=include_response_in_prompt,
+    )
     if extra_context and str(extra_context).strip():
         pert_text = format_clinical_perturbation(f"{pert_text} {str(extra_context).strip()}")
     raw_prompt = build_prompt(
@@ -249,7 +297,9 @@ def build_tier3_prompt_records(
     gene_names: Sequence[str], *, n_samples_per_contrast: int = 5, top_k_genes: int = 1000,
     prior_mode: str = "unconditioned",
     baseline_expr: Mapping[str, Sequence[float] | np.ndarray] | Sequence[Any] | np.ndarray | None = None,
-    wrap_turn: bool = True, **prompt_kwargs: Any,
+    wrap_turn: bool = True,
+    include_response_in_prompt: bool = False,
+    **prompt_kwargs: Any,
 ) -> list[Tier3PromptRecord]:
     """Expand Tier 3 contrast rows into deterministic `Tier3PromptRecord`s (`{contrast_id}__s{seed_idx}`)."""
     if int(n_samples_per_contrast) < 1:
@@ -274,12 +324,23 @@ def build_tier3_prompt_records(
         prompt_text = build_tier3_prompt(
             ctrl_vec, gene_names, cohort_id=cohort_id, compartment=compartment, treatment_arm=treatment_arm,
             response_label=response_label, contrast_type=contrast_type, top_k_genes=top_k_genes,
-            prior_mode=prior_mode, baseline_expr=base_vec, wrap_turn=wrap_turn, **prompt_kwargs,
+            prior_mode=prior_mode, baseline_expr=base_vec, wrap_turn=wrap_turn,
+            include_response_in_prompt=include_response_in_prompt, **prompt_kwargs,
         )
+        prompt_sha256 = compute_prompt_sha256(prompt_text)
         extra_meta = {k: v for k, v in row.items() if k not in _CORE_KEYS}
         if isinstance(row.get("metadata"), Mapping):
             extra_meta.update(dict(row["metadata"]))
-        base_meta = _sanitize_json({**extra_meta, "prior_mode": prior_mode, "top_k_genes": int(top_k_genes), "wrap_turn": bool(wrap_turn), "n_samples_per_contrast": int(n_samples_per_contrast)})
+        base_meta = _sanitize_json({
+            **extra_meta,
+            "prior_mode": prior_mode,
+            "top_k_genes": int(top_k_genes),
+            "wrap_turn": bool(wrap_turn),
+            "n_samples_per_contrast": int(n_samples_per_contrast),
+            "outcome_blind": not bool(include_response_in_prompt),
+            "include_response_in_prompt": bool(include_response_in_prompt),
+            "prompt_sha256": prompt_sha256,
+        })
         for seed_idx in range(int(n_samples_per_contrast)):
             prompt_id = f"{contrast_id}__s{seed_idx}"
             if prompt_id in seen_ids:
