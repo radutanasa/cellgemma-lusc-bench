@@ -325,6 +325,7 @@ def test_week3_notebook_valid_nbformat_and_dual_phase_guardrails():
     assert "run_rhaister_tier1_cv" in full_source
     assert "run_rhaister_tier2_cv" in full_source
     assert "LINCSCMapBaseline" in full_source
+    assert "validate_b5_not_stale_zeros" in full_source
     assert "summarize_benchmark_by_stratum" in full_source
     assert "paired_method_comparisons" in full_source
     assert "tier2_benchmark_by_stratum.csv" in full_source
@@ -354,6 +355,10 @@ def test_week3_notebook_split_phase_execution_has_no_undefined_names():
     # Setup + Phase B resuming directly at B.4 publication stats cell (15) from Drive CSVs
     phase_b_resume_stats = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 11, 15, 16))
     _assert_no_ruff_name_errors(phase_b_resume_stats, label="04_tier2 Setup + Phase B (resume B.4 stats)")
+
+    # Setup + Phase B fast B5 refresh (skip 6-decoder sweep cell 12 & Tier 1 cell 13; recompute B1-B5 + stats)
+    phase_b_b5_refresh = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 11, 14, 15, 16))
+    _assert_no_ruff_name_errors(phase_b_b5_refresh, label="04_tier2 Setup + Phase B (fast B5 refresh)")
 
 
 def test_week4_notebook_valid_nbformat_and_cpu_guardrails():

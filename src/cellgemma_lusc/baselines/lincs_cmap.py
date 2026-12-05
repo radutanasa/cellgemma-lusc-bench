@@ -153,6 +153,12 @@ class LINCSCMapBaseline:
         weighted: bool = True,
     ) -> LINCSCMapBaseline:
         """Construct a LINCS CMap baseline directly from a cached `L1000HCC15AuditBundle`."""
+        if len(bundle.sig_ids) == 0 or bundle.modz_matrix.shape[0] == 0:
+            raise ValueError(
+                "Cannot construct LINCSCMapBaseline from an empty L1000HCC15AuditBundle "
+                "(0 signatures). Rebuild tier2_l1000_hcc15_audit.npz via Notebook 03 Stage 3 "
+                "or `scripts/run_tier2_geo_prep.py --stage l1000 --force`."
+            )
         smi_map = (
             {str(k).strip().lower(): str(v).strip() for k, v in smiles_lookup.items()}
             if smiles_lookup is not None
@@ -364,3 +370,47 @@ class LINCSCMapBaseline:
             else np.zeros((0, len(self.genes)), dtype=np.float32)
         )
         return mat, meta_rows
+
+
+_NON_CHEMICAL_STRATA: frozenset[str] = frozenset(
+    {
+        "genetic_kd_ko",
+        "genetic_oe",
+        "cytokine_exploratory",
+        "bonus_unseen_lusc",
+        "quarantined_audit_arm",
+    }
+)
+
+
+def validate_b5_not_stale_zeros(
+    per_contrast_rows: Sequence[Mapping[str, Any]],
+    *,
+    method_name: str = "B5_lincs_cmap",
+) -> None:
+    """Fail loudly if `B5_lincs_cmap` rows are degenerate all-zeros on every chemical contrast.
+
+    Prevents stale `tier2_baselines_per_contrast.csv` caches produced from an empty 0-signature
+    `tier2_l1000_hcc15_audit.npz` bundle from silently polluting summary or paired-stats tables.
+    """
+    b5_rows = [r for r in per_contrast_rows if str(r.get("method")) == method_name]
+    if not b5_rows:
+        return
+    chem_rows = [r for r in b5_rows if str(r.get("stratum", "")) not in _NON_CHEMICAL_STRATA]
+    if not chem_rows:
+        return
+
+    def _is_zero_row(row: Mapping[str, Any]) -> bool:
+        r_val = float(row.get("pearson_delta", 0.0))
+        d_val = float(row.get("top50_dir_match", 0.0))
+        return np.isfinite(r_val) and np.isfinite(d_val) and abs(r_val) <= 1e-12 and abs(d_val) <= 1e-12
+
+    if all(_is_zero_row(r) for r in chem_rows):
+        raise RuntimeError(
+            f"Detected degenerate all-zero {method_name!r} metrics across all {len(chem_rows)} "
+            "chemical contrasts (pearson_delta==0 and top50_dir_match==0). "
+            "This indicates a stale tier2_baselines_per_contrast.csv or an empty L1000 bundle. "
+            "Rebuild tier2_l1000_hcc15_audit.npz (Notebook 03 Stage 3 / run_tier2_geo_prep.py "
+            "--stage l1000) and recompute B1-B5 baselines (Notebook 04 Cell 14 / "
+            "run_week3_baselines.py)."
+        )

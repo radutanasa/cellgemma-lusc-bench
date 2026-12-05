@@ -19,6 +19,7 @@ import importlib
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -38,6 +39,7 @@ for _candidate in (
 from cellgemma_lusc.baselines.lincs_cmap import (  # noqa: E402
     LINCSCMapBaseline,
     load_l1000_pert_smiles,
+    validate_b5_not_stale_zeros,
 )
 from cellgemma_lusc.baselines.mean_shift import (  # noqa: E402
     predict_pretrained_mean_shift,
@@ -171,6 +173,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=_env_bool("WEEK3_RUN_GSEA", False),
         help="Run Hallmark & Reactome preranked GSEA (requires gseapy or local GMT).",
+    )
+    parser.add_argument(
+        "--reuse-pretrained-sweep",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WEEK3_REUSE_PRETRAINED_SWEEP", False),
+        help=(
+            "Opt-in: reuse existing tier2_pretrained_decoder_sweep.csv from Drive (B5-independent) "
+            "while still recomputing and overwriting B1-B5 baselines, stratum summary, and paired stats."
+        ),
     )
     parser.add_argument("--mlp-epochs", type=int, default=_env_int("WEEK3_MLP_EPOCHS", 100))
     parser.add_argument("--mlp-hidden-dim", type=int, default=_env_int("WEEK3_MLP_HIDDEN_DIM", 1024))
@@ -331,10 +342,23 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
     l1000_path = tier2_dir / "tier2_l1000_hcc15_audit.npz"
     if l1000_path.is_file():
         l1000_bundle = load_l1000_hcc15_audit_bundle(l1000_path)
-        pert_info_path = tier2_dir / "raw" / "GSE92742" / "GSE92742_Broad_LINCS_pert_info.txt.gz"
-        smi_lookup = load_l1000_pert_smiles(pert_info_path) if pert_info_path.is_file() else None
+        l1000_raw_dir = tier2_dir / "raw" / "GSE92742"
+        smi_lookup: dict[str, str] = {}
+        for smi_file in (
+            l1000_raw_dir / "GSE92742_Broad_LINCS_pert_info.txt.gz",
+            l1000_raw_dir / "compoundinfo_beta.txt",
+        ):
+            if smi_file.is_file():
+                smi_lookup.update(load_l1000_pert_smiles(smi_file))
         l1000_cmap = LINCSCMapBaseline.from_l1000_hcc15_bundle(
-            l1000_bundle, smiles_lookup=smi_lookup, top_k=5
+            l1000_bundle, smiles_lookup=smi_lookup or None, top_k=5
+        )
+        n_ref_smi = sum(bool(s) for s in l1000_cmap.smiles)
+        print(
+            f"[b5] Loaded L1000 CMap reference: {len(l1000_cmap.compound_names)} sigs | "
+            f"with SMILES={n_ref_smi}/{len(l1000_cmap.compound_names)} | "
+            f"fp_backend={l1000_cmap.fp_backend}",
+            flush=True,
         )
 
     tahoe_mean_delta: dict[str, float] | None = None
@@ -372,8 +396,17 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
 
     all_per_contrast_rows: list[dict[str, Any]] = []
     sweep_rows: list[dict[str, Any]] = []
+    sweep_csv_path = paths.metrics_dir / "tier2_pretrained_decoder_sweep.csv"
 
-    if ckpt_path.is_file():
+    if args.reuse_pretrained_sweep and sweep_csv_path.is_file() and not hcc15_ckpt_path.is_file():
+        sweep_rows = pd.read_csv(sweep_csv_path).to_dict(orient="records")
+        all_per_contrast_rows.extend(sweep_rows)
+        print(
+            f"[sweep] Reused existing B5-independent 6-decoder sweep ({len(sweep_rows)} rows) "
+            f"from {sweep_csv_path}",
+            flush=True,
+        )
+    elif ckpt_path.is_file():
         dec_names = _parse_csv(args.decoders)
         views = _parse_csv(args.scaling_views)
         hcc15_ctrl = next(
@@ -496,12 +529,21 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
     baseline_preds["B4_rhaister_loso"] = rh_loso["pred_deltas"]
     baseline_preds["B4_rhaister_loco"] = rh_loco["pred_deltas"]
 
+    b5_diagnostics: dict[str, Any] | None = None
     if l1000_cmap is not None and l1000_cmap.genes == [g.upper() for g in bundle.genes]:
-        cmap_preds, _ = l1000_cmap.predict_batch(
+        cmap_preds, cmap_meta = l1000_cmap.predict_batch(
             perturbations,
             perturbation_types=[c.perturbation_type for c in bundle.contrasts],
         )
         baseline_preds["B5_lincs_cmap"] = cmap_preds
+        match_counts = dict(sorted(Counter(str(m["match_type"]) for m in cmap_meta).items()))
+        b5_diagnostics = {
+            "n_ref_signatures": len(l1000_cmap.compound_names),
+            "n_ref_with_smiles": sum(bool(s) for s in l1000_cmap.smiles),
+            "fp_backend": l1000_cmap.fp_backend,
+            "match_type_counts": match_counts,
+        }
+        print(f"[b5] Tier 2 B5_lincs_cmap match types: {match_counts}", flush=True)
 
     baseline_rows: list[dict[str, Any]] = []
     for m_name, preds in baseline_preds.items():
@@ -524,11 +566,13 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
         baseline_rows.extend(rows)
         all_per_contrast_rows.extend(rows)
 
+    validate_b5_not_stale_zeros(baseline_rows)
     pd.DataFrame(baseline_rows).to_csv(
         paths.metrics_dir / "tier2_baselines_per_contrast.csv", index=False
     )
 
     # 4. Stratum summary with 10,000x bootstrap 95% CIs + paired Wilcoxon BH-FDR
+    validate_b5_not_stale_zeros(all_per_contrast_rows)
     stratum_summary = summarize_benchmark_by_stratum(
         all_per_contrast_rows, n_boot=args.n_boot, seed=args.seed
     )
@@ -558,6 +602,10 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
         "methods_evaluated": available_methods,
         "n_bootstrap": args.n_boot,
         "run_gsea": bool(args.run_gsea),
+        "reused_pretrained_sweep": bool(
+            args.reuse_pretrained_sweep and sweep_csv_path.is_file() and not hcc15_ckpt_path.is_file()
+        ),
+        "b5_lincs_cmap": b5_diagnostics,
         "gate3_tier1": gate3_report,
         "outputs": {
             "baselines_per_contrast_csv": str(paths.metrics_dir / "tier2_baselines_per_contrast.csv"),

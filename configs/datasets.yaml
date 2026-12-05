@@ -1004,9 +1004,11 @@ tier2:
         cell_info: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE92nnn/GSE92742/suppl/GSE92742_Broad_LINCS_cell_info.txt.gz"
       clue_s3_lincs2020:
         level5_trt_cp_gctx: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/level5/level5_beta_trt_cp_n720216x12328.gctx"
+        level5_ctl_gctx: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/level5/level5_beta_ctl_n58022x12328.gctx"
         siginfo: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/siginfo_beta.txt"
         geneinfo: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/geneinfo_beta.txt"
         cellinfo: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/cellinfo_beta.txt"
+        compoundinfo: "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/compoundinfo_beta.txt"
       overlap_status: "potentially_seen_in_l1000_training"
       notes: "Quarantined audit arm (quarantined_audit_arm=true): HCC15 362 trt_cp (6 h) + 17 ctl_vehicle via Clue.io S3 uncompressed LINCS2020 HTTP byte-range slicing (~18 MB). Never mixed into primary zero-shot OOD aggregates."
       contrasts:

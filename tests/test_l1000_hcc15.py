@@ -13,9 +13,12 @@ import pytest
 from cellgemma_lusc.data.l1000_hcc15 import (
     L1000HCC15AuditBundle,
     build_l1000_hcc15_audit_bundle,
+    build_lincs2020_fallback_sig_id_map,
+    derive_lincs2020_plate_well_sig_id,
     filter_hcc15_sig_info,
     load_l1000_hcc15_audit_bundle,
     map_l1000_genes_to_canonical,
+    save_l1000_hcc15_audit_bundle,
     slice_gctx_columns_http_range,
 )
 
@@ -174,3 +177,223 @@ def test_map_l1000_genes_and_gctx_range_slice_roundtrip(tmp_path: Path):
     assert reloaded.sig_ids == bundle.sig_ids
     assert np.allclose(reloaded.modz_matrix, bundle.modz_matrix)
     assert cache_npz.with_suffix(".meta.json").is_file()
+
+
+def test_geo_3part_to_lincs2020_plate_well_matching_and_dedup(tmp_path: Path):
+    """Verify GEO GSE92742 3-part sig_ids resolve to LINCS2020 2-part <plate>:<well> GCTX cols."""
+    assert (
+        derive_lincs2020_plate_well_sig_id(
+            "CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1",
+            "CPC006_HCC15_6H_X1.A2_F1B5_DUO52HI53LO:K11|CPC006_HCC15_6H_X1_B5_DUO52HI53LO:K11",
+        )
+        == "CPC006_HCC15_6H:K11"
+    )
+    assert derive_lincs2020_plate_well_sig_id("CPC006_HCC15_6H:A17", "-666") is None
+
+    target_genes = ["DDR1", "HMOX1", "TP53"]
+    gene_info = pd.DataFrame(
+        {
+            "pr_gene_id": ["780", "3162", "7157"],
+            "pr_gene_symbol": ["DDR1", "HMOX1", "TP53"],
+            "pr_is_lm": ["1", "0", "1"],
+            "pr_is_bing": ["1", "1", "1"],
+        }
+    )
+    # LINCS2020 GCTX uses 2-part plate:well column IDs
+    gctx_cols = ["OTHER:A01", "CPC006_HCC15_6H:K11", "CPC006_HCC15_6H:E16"]
+    raw_mat = np.array(
+        [
+            [9.0, 9.0, 9.0],
+            [1.5, -2.5, 3.0],  # K11 (zebularine)
+            [-0.5, 4.0, -1.0],  # E16 (nitrendipine)
+        ],
+        dtype=np.float32,
+    )
+    gctx_path = _create_mock_gctx(
+        tmp_path / "lincs2020_plate_well.gctx", gctx_cols, ["780", "3162", "7157"], raw_mat
+    )
+    mock_fs = _MockRangeFilesystem(gctx_path)
+
+    sig_df = pd.DataFrame(
+        {
+            "sig_id": [
+                "CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1",
+                "CPC006_HCC15_6H:BRD-A02006392-001-09-9:10",
+                "CPC006_HCC15_6H:BRD-K15409150-001-02-5:30",  # missing from LINCS2020
+                "CPC006_HCC15_6H:A17",
+            ],
+            "pert_id": ["BRD-A01145011", "BRD-A02006392", "BRD-K15409150", "DMSO"],
+            "pert_iname": ["zebularine", "nitrendipine", "penfluridol", "DMSO"],
+            "pert_type": ["trt_cp", "trt_cp", "trt_cp", "ctl_vehicle"],
+            "cell_id": ["HCC15", "HCC15", "HCC15", "HCC15"],
+            "pert_idose": ["10 uM", "10 uM", "30 uM", "-666"],
+            "pert_itime": ["6 h", "6 h", "6 h", "6 h"],
+            "distil_id": [
+                "CPC006_HCC15_6H_X1.A2_F1B5_DUO52HI53LO:K11|CPC006_HCC15_6H_X2_F2B4_DUO52HI53LO:K11",
+                "CPC006_HCC15_6H_X1.A2_F1B5_DUO52HI53LO:E16",
+                "CPC006_HCC15_6H_X1.A2_F1B5_DUO52HI53LO:P12",
+                "CPC006_HCC15_6H_X2_F2B4_DUO52HI53LO:A17",
+            ],
+        }
+    )
+    fb_map = build_lincs2020_fallback_sig_id_map(sig_df)
+    assert fb_map["CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1"] == "CPC006_HCC15_6H:K11"
+    assert fb_map["CPC006_HCC15_6H:BRD-A02006392-001-09-9:10"] == "CPC006_HCC15_6H:E16"
+    assert "CPC006_HCC15_6H:A17" not in fb_map
+
+    sig_path = tmp_path / "sig_info_geo.txt.gz"
+    gene_path = tmp_path / "gene_info_geo.txt.gz"
+    with gzip.open(sig_path, "wt", encoding="utf-8") as f:
+        sig_df.to_csv(f, sep="\t", index=False)
+    with gzip.open(gene_path, "wt", encoding="utf-8") as f:
+        gene_info.to_csv(f, sep="\t", index=False)
+
+    cache_npz = tmp_path / "tier2_l1000_hcc15_audit.npz"
+    bundle = build_l1000_hcc15_audit_bundle(
+        sig_info_path=sig_path,
+        gene_info_path=gene_path,
+        gctx_url_or_path="https://s3.amazonaws.com/macchiato.clue.io/lincs2020_mock.gctx",
+        target_genes=target_genes,
+        cache_path=cache_npz,
+        filesystem=mock_fs,
+    )
+    assert bundle.sig_ids == [
+        "CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1",
+        "CPC006_HCC15_6H:BRD-A02006392-001-09-9:10",
+    ]
+    assert bundle.pert_inames == ["zebularine", "nitrendipine"]
+    assert bundle.pert_ids == ["BRD-A01145011", "BRD-A02006392"]
+    assert bundle.modz_matrix.shape == (2, 3)
+    assert np.allclose(bundle.modz_matrix[0], [1.5, -2.5, 3.0])
+    assert np.allclose(bundle.modz_matrix[1], [-0.5, 4.0, -1.0])
+
+    # Duplicate well mapping (e.g. ctl_vehicle exact well + pooled DMSO:-666) deduplicates columns
+    ctl_gctx = _create_mock_gctx(
+        tmp_path / "ctl_mock.gctx",
+        ["CPC006_HCC15_6H:B17"],
+        ["780", "3162", "7157"],
+        np.array([[0.1, 0.2, 0.3]], dtype=np.float32),
+    )
+    ctl_mat, ctl_matched, _ = slice_gctx_columns_http_range(
+        ctl_gctx,
+        target_sig_ids=["CPC006_HCC15_6H:B17", "CPC006_HCC15_6H:DMSO:-666"],
+        fallback_sig_ids={"CPC006_HCC15_6H:DMSO:-666": "CPC006_HCC15_6H:B17"},
+    )
+    assert ctl_matched == ["CPC006_HCC15_6H:B17"]
+    assert ctl_mat.shape == (1, 3)
+
+
+def test_slice_gctx_and_builder_fail_loud_on_zero_matches(tmp_path: Path):
+    gctx_path = _create_mock_gctx(
+        tmp_path / "mismatched.gctx",
+        ["CPC006_HCC15_6H:K11"],
+        ["780", "7157"],
+        np.array([[1.0, -1.0]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="Matched 0/1 requested sig_ids"):
+        slice_gctx_columns_http_range(
+            gctx_path,
+            target_sig_ids=["CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1"],
+        )
+
+    # Without distil_id fallback, build_l1000_hcc15_audit_bundle also fails loudly
+    sig_df = pd.DataFrame(
+        {
+            "sig_id": ["CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1"],
+            "pert_id": ["BRD-A01145011"],
+            "pert_iname": ["zebularine"],
+            "pert_type": ["trt_cp"],
+            "cell_id": ["HCC15"],
+            "pert_itime": ["6 h"],
+        }
+    )
+    gene_df = pd.DataFrame(
+        {
+            "pr_gene_id": ["780", "7157"],
+            "pr_gene_symbol": ["DDR1", "TP53"],
+            "pr_is_lm": ["1", "1"],
+        }
+    )
+    sig_path = tmp_path / "sig_no_distil.txt.gz"
+    gene_path = tmp_path / "gene_no_distil.txt.gz"
+    with gzip.open(sig_path, "wt", encoding="utf-8") as f:
+        sig_df.to_csv(f, sep="\t", index=False)
+    with gzip.open(gene_path, "wt", encoding="utf-8") as f:
+        gene_df.to_csv(f, sep="\t", index=False)
+
+    with pytest.raises(ValueError, match="Matched 0/1 requested sig_ids"):
+        build_l1000_hcc15_audit_bundle(
+            sig_info_path=sig_path,
+            gene_info_path=gene_path,
+            gctx_url_or_path=gctx_path,
+            target_genes=["DDR1", "TP53"],
+        )
+
+
+def test_cached_empty_l1000_bundle_auto_invalidates_without_force(tmp_path: Path):
+    """A pre-existing 0-signature cached .npz on Drive must auto-rebuild even with force=False."""
+    target_genes = ["DDR1", "TP53"]
+    cache_npz = tmp_path / "tier2_l1000_hcc15_audit.npz"
+    broken_empty = L1000HCC15AuditBundle(
+        genes=target_genes,
+        sig_ids=[],
+        pert_ids=[],
+        pert_inames=[],
+        pert_doses=[],
+        pert_times=[],
+        ctl_vehicle_sig_ids=["CPC006_HCC15_6H:A17"],
+        modz_matrix=np.zeros((0, 2), dtype=np.float32),
+        landmark_mask=np.array([True, True]),
+        measured_mask=np.array([True, True]),
+        n_landmark_mapped=2,
+        n_total_mapped=2,
+        quarantined_audit_arm=True,
+    )
+    save_l1000_hcc15_audit_bundle(broken_empty, cache_npz)
+    assert len(load_l1000_hcc15_audit_bundle(cache_npz).sig_ids) == 0
+
+    gctx_path = _create_mock_gctx(
+        tmp_path / "lincs2020_good.gctx",
+        ["CPC006_HCC15_6H:K11"],
+        ["780", "7157"],
+        np.array([[2.5, -1.25]], dtype=np.float32),
+    )
+    sig_df = pd.DataFrame(
+        {
+            "sig_id": ["CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1"],
+            "pert_id": ["BRD-A01145011"],
+            "pert_iname": ["zebularine"],
+            "pert_type": ["trt_cp"],
+            "cell_id": ["HCC15"],
+            "pert_itime": ["6 h"],
+            "distil_id": ["CPC006_HCC15_6H_X1:K11"],
+        }
+    )
+    gene_df = pd.DataFrame(
+        {
+            "pr_gene_id": ["780", "7157"],
+            "pr_gene_symbol": ["DDR1", "TP53"],
+            "pr_is_lm": ["1", "1"],
+        }
+    )
+    sig_path = tmp_path / "sig_good.txt.gz"
+    gene_path = tmp_path / "gene_good.txt.gz"
+    with gzip.open(sig_path, "wt", encoding="utf-8") as f:
+        sig_df.to_csv(f, sep="\t", index=False)
+    with gzip.open(gene_path, "wt", encoding="utf-8") as f:
+        gene_df.to_csv(f, sep="\t", index=False)
+
+    rebuilt = build_l1000_hcc15_audit_bundle(
+        sig_info_path=sig_path,
+        gene_info_path=gene_path,
+        gctx_url_or_path=gctx_path,
+        target_genes=target_genes,
+        cache_path=cache_npz,
+        force=False,
+    )
+    assert len(rebuilt.sig_ids) == 1
+    assert np.allclose(rebuilt.modz_matrix[0], [2.5, -1.25])
+    # Rebuilt file is persisted atomically on disk
+    persisted = load_l1000_hcc15_audit_bundle(cache_npz)
+    assert len(persisted.sig_ids) == 1
+    assert np.allclose(persisted.modz_matrix[0], [2.5, -1.25])

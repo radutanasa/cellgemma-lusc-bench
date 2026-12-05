@@ -14,7 +14,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -40,9 +40,11 @@ GEO_L1000_URLS: dict[str, str] = {
 
 CLUE_S3_LINCS2020_URLS: dict[str, str] = {
     "level5_trt_cp_gctx": "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/level5/level5_beta_trt_cp_n720216x12328.gctx",
+    "level5_ctl_gctx": "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/level5/level5_beta_ctl_n58022x12328.gctx",
     "siginfo": "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/siginfo_beta.txt",
     "geneinfo": "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/geneinfo_beta.txt",
     "cellinfo": "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/cellinfo_beta.txt",
+    "compoundinfo": "https://s3.amazonaws.com/macchiato.clue.io/builds/LINCS2020/compoundinfo_beta.txt",
 }
 
 
@@ -211,17 +213,76 @@ def _decode_hdf5_strings(arr: np.ndarray) -> list[str]:
     return out
 
 
+def derive_lincs2020_plate_well_sig_id(sig_id: str, distil_id: str | None = None) -> str | None:
+    """Derive a LINCS2020 `<plate>:<well>` column ID from a GEO `GSE92742` `sig_id` + `distil_id`.
+
+    GEO Phase I `GSE92742` encodes compound signatures as `<plate>:<full_pert_id>:<dose>`
+    (e.g. `CPC006_HCC15_6H:BRD-A01145011-001-01-4:11.1`), whereas Clue.io S3 `LINCS2020`
+    Level-5 GCTX files index `HCC15` columns as `<plate>:<well>` (e.g. `CPC006_HCC15_6H:K11`).
+    Extracting the well suffix from the first replicate entry in `distil_id` resolves the
+    exact LINCS2020 column ID with zero extra metadata downloads.
+    """
+    sig_s = str(sig_id or "").strip()
+    distil_s = str(distil_id or "").strip()
+    if not sig_s or not distil_s or distil_s == "-666":
+        return None
+    plate_prefix = sig_s.split(":", 1)[0].strip()
+    first_inst = next((tok.strip() for tok in distil_s.split("|") if tok.strip()), "")
+    if not plate_prefix or ":" not in first_inst:
+        return None
+    well = first_inst.rsplit(":", 1)[-1].strip()
+    if not well or well == "-666":
+        return None
+    return f"{plate_prefix}:{well}"
+
+
+def build_lincs2020_fallback_sig_id_map(sig_df: pd.DataFrame) -> dict[str, str]:
+    """Build a `{sig_id -> <plate>:<well>}` fallback map from a GEO `sig_info` DataFrame."""
+    if "sig_id" not in sig_df.columns or "distil_id" not in sig_df.columns:
+        return {}
+    mapping: dict[str, str] = {}
+    for sid, distil in zip(sig_df["sig_id"].astype(str), sig_df["distil_id"].astype(str)):
+        sid_s = sid.strip()
+        derived = derive_lincs2020_plate_well_sig_id(sid_s, distil)
+        if derived and derived != sid_s:
+            mapping[sid_s] = derived
+    return mapping
+
+
+def _is_valid_cached_l1000_bundle(
+    bundle: L1000HCC15AuditBundle,
+    target_genes: Sequence[str],
+) -> bool:
+    canonical = [str(g).strip().upper() for g in target_genes]
+    if len(bundle.sig_ids) == 0:
+        return False
+    if bundle.modz_matrix.ndim != 2:
+        return False
+    if bundle.modz_matrix.shape != (len(bundle.sig_ids), len(canonical)):
+        return False
+    if bundle.genes != canonical:
+        return False
+    if int(bundle.n_total_mapped) <= 0:
+        return False
+    return True
+
+
 def slice_gctx_columns_http_range(
     gctx_url_or_path: str | Path,
     target_sig_ids: Sequence[str],
     *,
+    fallback_sig_ids: Mapping[str, str] | None = None,
+    fail_if_empty: bool = True,
     filesystem: Any | None = None,
     block_size: int = 2**20,
 ) -> tuple[np.ndarray, list[str], list[str]]:
     """Byte-range slice only `target_sig_ids` from an uncompressed HDF5/GCTX via `fsspec` + `h5py`.
 
     For Broad/Clue.io S3 `LINCS2020/level5/level5_beta_trt_cp_n720216x12328.gctx` (35.5 GB),
-    this transfers only the HDF5 metadata index + the requested 362 HCC15 signatures (~18 MB).
+    this transfers only the HDF5 metadata index + the requested 361 HCC15 signatures (~18 MB).
+    When an exact `sig_id` is absent from `0/META/COL/id` (e.g. GEO `GSE92742` 3-part IDs vs
+    `LINCS2020` 2-part `<plate>:<well>` IDs), checks `fallback_sig_ids[sig_id]` while keeping
+    the caller's `sig_id` in `matched_sig_ids` for metadata alignment.
 
     Returns:
         `(matrix_sigs_by_genes, matched_sig_ids, row_gene_ids)` with dtype `float32`.
@@ -259,14 +320,38 @@ def slice_gctx_columns_http_range(
 
             col_lookup = {cid: i for i, cid in enumerate(col_ids)}
             matched_pairs: list[tuple[int, str]] = []
-            seen: set[str] = set()
+            seen_requested: set[str] = set()
+            seen_col_indices: set[int] = set()
             for sid in target_sig_ids:
                 sid_s = str(sid).strip()
-                if sid_s in col_lookup and sid_s not in seen:
-                    matched_pairs.append((col_lookup[sid_s], sid_s))
-                    seen.add(sid_s)
+                if not sid_s or sid_s in seen_requested:
+                    continue
+                seen_requested.add(sid_s)
+                col_idx = col_lookup.get(sid_s)
+                if col_idx is None and fallback_sig_ids is not None:
+                    alt = str(fallback_sig_ids.get(sid_s, "")).strip()
+                    if alt:
+                        col_idx = col_lookup.get(alt)
+                if col_idx is not None and col_idx not in seen_col_indices:
+                    matched_pairs.append((col_idx, sid_s))
+                    seen_col_indices.add(col_idx)
 
             if not matched_pairs:
+                if fail_if_empty and len(seen_requested) > 0:
+                    req_sample = [str(s).strip() for s in target_sig_ids[:3]]
+                    fb_sample = (
+                        [fallback_sig_ids.get(s) for s in req_sample]
+                        if fallback_sig_ids is not None
+                        else []
+                    )
+                    col_sample = col_ids[:3]
+                    raise ValueError(
+                        f"Matched 0/{len(seen_requested)} requested sig_ids in GCTX {target_str!r}. "
+                        f"Requested sample={req_sample!r}, fallback sample={fb_sample!r}, "
+                        f"GCTX 0/META/COL/id sample={col_sample!r}. "
+                        "Verify sig_info schema matches the GCTX column ID format "
+                        "(e.g. pass fallback_sig_ids for GEO GSE92742 -> LINCS2020 plate:well mapping)."
+                    )
                 return (
                     np.zeros((0, len(row_ids)), dtype=np.float32),
                     [],
@@ -417,9 +502,29 @@ def build_l1000_hcc15_audit_bundle(
     filesystem: Any | None = None,
     force: bool = False,
 ) -> L1000HCC15AuditBundle:
-    """Build (or resume from cache) the quarantined `GSE92742` `HCC15` L1000 audit bundle."""
+    """Build (or resume from cache) the quarantined `GSE92742` `HCC15` L1000 audit bundle.
+
+    Automatically invalidates and rebuilds an existing cached `.npz` if it contains 0 signatures
+    or does not match `target_genes` (e.g. a broken cache produced before the GEO -> LINCS2020
+    `<plate>:<well>` `sig_id` mapping fix), even when `force=False`.
+    """
     if cache_path is not None and not force and Path(cache_path).is_file():
-        return load_l1000_hcc15_audit_bundle(cache_path)
+        try:
+            cached = load_l1000_hcc15_audit_bundle(cache_path)
+            if _is_valid_cached_l1000_bundle(cached, target_genes):
+                return cached
+            print(
+                f"[l1000] Cached bundle at {cache_path} is empty or mismatched "
+                f"(n_sigs={len(cached.sig_ids)}, shape={cached.modz_matrix.shape}, "
+                f"n_genes={len(cached.genes)} vs expected {len(target_genes)}); "
+                "automatically invalidating and rebuilding.",
+                flush=True,
+            )
+        except Exception as exc:
+            print(
+                f"[l1000] Failed to load cached bundle at {cache_path} ({exc}); rebuilding.",
+                flush=True,
+            )
 
     sig_df = _read_tsv_auto(sig_info_path)
     gene_df = _read_tsv_auto(gene_info_path)
@@ -431,11 +536,22 @@ def build_l1000_hcc15_audit_bundle(
 
     sig_col = "sig_id"
     requested_sigs = trt_cp_df[sig_col].astype(str).tolist()
+    if not requested_sigs:
+        raise ValueError(f"No HCC15 trt_cp signatures found in {sig_info_path!r}.")
+
+    fallback_sig_ids = build_lincs2020_fallback_sig_id_map(trt_cp_df)
     raw_mat, matched_sigs, row_gene_ids = slice_gctx_columns_http_range(
         gctx_url_or_path,
         target_sig_ids=requested_sigs,
+        fallback_sig_ids=fallback_sig_ids or None,
+        fail_if_empty=True,
         filesystem=filesystem,
     )
+    if not matched_sigs or raw_mat.shape[0] == 0:
+        raise ValueError(
+            f"Refusing to build empty L1000HCC15AuditBundle: matched 0/{len(requested_sigs)} "
+            f"HCC15 signatures from {gctx_url_or_path!r}."
+        )
 
     aligned_mat = align_l1000_matrix_to_canonical(
         raw_mat,
@@ -444,7 +560,7 @@ def build_l1000_hcc15_audit_bundle(
         n_target_genes=len(target_genes),
     )
 
-    sig_meta = trt_cp_df.set_index(sig_col)
+    sig_meta = trt_cp_df.drop_duplicates(subset=[sig_col]).set_index(sig_col)
     iname_col = "pert_iname" if "pert_iname" in trt_cp_df.columns else "cmap_name"
     dose_col = "pert_idose" if "pert_idose" in trt_cp_df.columns else "pert_dose"
     time_col = "pert_itime" if "pert_itime" in trt_cp_df.columns else "pert_time"

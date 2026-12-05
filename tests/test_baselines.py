@@ -14,6 +14,7 @@ from cellgemma_lusc.baselines.cv_splits import (
 from cellgemma_lusc.baselines.lincs_cmap import (
     LINCSCMapBaseline,
     tanimoto_similarity_batch,
+    validate_b5_not_stale_zeros,
 )
 from cellgemma_lusc.baselines.mean_shift import (
     predict_pretrained_mean_shift,
@@ -317,3 +318,38 @@ def test_b5_lincs_cmap_exact_tanimoto_and_combo():
     refs = np.array([[1, 1, 0, 0], [1, 0, 1, 0], [0, 0, 1, 1]], dtype=np.float32)
     sims = tanimoto_similarity_batch(q, refs)
     assert np.allclose(sims, [1.0, 1.0 / 3.0, 0.0])
+
+
+def test_b5_lincs_cmap_fails_loud_on_empty_bundle_and_stale_zeros():
+    empty_bundle = L1000HCC15AuditBundle(
+        genes=["G0", "G1"],
+        sig_ids=[],
+        pert_ids=[],
+        pert_inames=[],
+        pert_doses=[],
+        pert_times=[],
+        ctl_vehicle_sig_ids=["C1"],
+        modz_matrix=np.zeros((0, 2), dtype=np.float32),
+        landmark_mask=np.array([True, True]),
+        measured_mask=np.array([True, True]),
+        n_landmark_mapped=2,
+        n_total_mapped=2,
+        quarantined_audit_arm=True,
+    )
+    with pytest.raises(ValueError, match="empty L1000HCC15AuditBundle"):
+        LINCSCMapBaseline.from_l1000_hcc15_bundle(empty_bundle)
+
+    # Stale all-zero B5 rows across chemical strata fail loudly
+    stale_rows = [
+        {"method": "B5_lincs_cmap", "stratum": "in_vitro_chemical", "pearson_delta": 0.0, "top50_dir_match": 0.0},
+        {"method": "B5_lincs_cmap", "stratum": "genetic_kd_ko", "pearson_delta": 0.0, "top50_dir_match": 0.0},
+    ]
+    with pytest.raises(RuntimeError, match="degenerate all-zero"):
+        validate_b5_not_stale_zeros(stale_rows)
+
+    # Real non-zero chemical B5 rows pass even when genetic strata remain zero
+    valid_rows = [
+        {"method": "B5_lincs_cmap", "stratum": "in_vitro_chemical", "pearson_delta": 0.14, "top50_dir_match": 0.56},
+        {"method": "B5_lincs_cmap", "stratum": "genetic_kd_ko", "pearson_delta": 0.0, "top50_dir_match": 0.0},
+    ]
+    validate_b5_not_stale_zeros(valid_rows)

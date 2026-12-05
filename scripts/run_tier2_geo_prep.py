@@ -337,6 +337,10 @@ def run_stage_l1000(
         cache_path=cache_path,
         force=bool(args.force),
     )
+    if len(bundle.sig_ids) == 0:
+        raise RuntimeError(
+            f"Built empty quarantined HCC15 L1000 bundle at {cache_path} (0 trt_cp signatures)."
+        )
     print(
         f"[l1000] Quarantined HCC15 audit bundle cached -> {cache_path} "
         f"(trt_cp={len(bundle.sig_ids)}, ctl_vehicle={len(bundle.ctl_vehicle_sig_ids)}, "

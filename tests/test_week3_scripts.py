@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
+import pytest
 import torch
 
 from cellgemma_lusc.checkpoint import JsonlCheckpointStore
@@ -14,6 +16,10 @@ from cellgemma_lusc.data.geo_lusc import (
     Tier2ContrastRecord,
     Tier2LUSCBundle,
     save_tier2_bundle,
+)
+from cellgemma_lusc.data.l1000_hcc15 import (
+    L1000HCC15AuditBundle,
+    save_l1000_hcc15_audit_bundle,
 )
 from cellgemma_lusc.data.tahoe_sw900 import TahoeSW900SmokeBundle, save_smoke_bundle
 from cellgemma_lusc.decoder.expression_decoder import ExpressionDecoder
@@ -183,3 +189,150 @@ def test_run_week3_baselines_end_to_end_offline(tmp_path, monkeypatch):
     saved = json.loads((metrics_dir / "tier2_week3_summary.json").read_text(encoding="utf-8"))
     assert saved["reference_method"] == "cellgemma_tahoe__raw_log2cpm"
     assert summary["n_tier2_contrasts"] == 5
+
+
+def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypatch):
+    """Verify Phase B fails loud on empty L1000 .npz and overwrites stale zero B5 CSVs on refresh."""
+    mod = _load_script("run_week3_baselines.py")
+    drive_root = tmp_path / "drive"
+    tier2_dir = drive_root / "tier2"
+    bundle = _build_dummy_tier2(tier2_dir)
+
+    pred_dir = drive_root / "results" / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    ckpt = pred_dir / "tier2_lusc_mean_global_vllm_bf16.jsonl"
+    store = JsonlCheckpointStore(ckpt)
+    for c in bundle.contrasts:
+        store.append(
+            {
+                "prompt_id": f"tier2_{c.contrast_id}__mean_global__raw_log2cpm",
+                "generations": ["+G0 +G1 -G2 -G3", "+G0 +G4 -G2 -G5"],
+                "generated_tokens": [8, 8],
+                "is_truncated": [False, False],
+                "metadata": {"contrast_id": c.contrast_id, "prior_mode": "mean_global"},
+            }
+        )
+
+    fake_md = {g: 0.05 for g in bundle.genes}
+    monkeypatch.setattr(mod, "_load_pretrained_mean_delta", lambda *a, **kw: fake_md)
+    import cellgemma_lusc.decoder.pretrained_sweep as ps
+
+    def _fake_load_dec(name, **kwargs):
+        torch.manual_seed(abs(hash(name)) % 1000)
+        dec = ExpressionDecoder()
+        dec.eval()
+        return dec, fake_md
+
+    monkeypatch.setattr(ps, "load_pretrained_decoder", _fake_load_dec)
+
+    # 1. Broken 0-signature L1000 bundle on Drive must fail loudly in Phase B
+    empty_l1k = L1000HCC15AuditBundle(
+        genes=bundle.genes,
+        sig_ids=[],
+        pert_ids=[],
+        pert_inames=[],
+        pert_doses=[],
+        pert_times=[],
+        ctl_vehicle_sig_ids=["C1"],
+        modz_matrix=np.zeros((0, len(bundle.genes)), dtype=np.float32),
+        landmark_mask=np.ones(len(bundle.genes), dtype=bool),
+        measured_mask=np.ones(len(bundle.genes), dtype=bool),
+        n_landmark_mapped=len(bundle.genes),
+        n_total_mapped=len(bundle.genes),
+        quarantined_audit_arm=True,
+    )
+    save_l1000_hcc15_audit_bundle(empty_l1k, tier2_dir / "tier2_l1000_hcc15_audit.npz")
+
+    base_cli = [
+        "--drive-root",
+        str(drive_root),
+        "--tier2-dir",
+        str(tier2_dir),
+        "--hf-cache-dir",
+        str(tmp_path / "hf_cache"),
+        "--decoders",
+        "tahoe",
+        "--scaling-views",
+        "raw_log2cpm",
+        "--mlp-epochs",
+        "3",
+        "--mlp-hidden-dim",
+        "16",
+        "--mlp-device",
+        "cpu",
+        "--n-boot",
+        "100",
+        "--no-run-gsea",
+        "--no-run-tier1-gate3",
+    ]
+    with pytest.raises(ValueError, match="empty L1000HCC15AuditBundle"):
+        mod.run_week3_baselines(mod.build_arg_parser().parse_args(base_cli))
+
+    # 2. Seed stale all-zero B5 CSVs + rebuilt non-empty L1000 bundle -> refresh overwrites all CSVs
+    metrics_dir = drive_root / "results" / "metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "method": "B5_lincs_cmap",
+                "contrast_id": "C1",
+                "stratum": "in_vitro_chemical",
+                "pearson_delta": 0.0,
+                "top50_dir_match": 0.0,
+            }
+        ]
+    ).to_csv(metrics_dir / "tier2_baselines_per_contrast.csv", index=False)
+
+    rng = np.random.default_rng(99)
+    good_l1k = L1000HCC15AuditBundle(
+        genes=bundle.genes,
+        sig_ids=["CPC006_HCC15_6H:K11", "CPC006_HCC15_6H:E16"],
+        pert_ids=["BRD-1", "BRD-2"],
+        pert_inames=["Vorinostat", "Palbociclib"],
+        pert_doses=["10 uM", "10 uM"],
+        pert_times=["6 h", "6 h"],
+        ctl_vehicle_sig_ids=["CPC006_HCC15_6H:A17"],
+        modz_matrix=rng.normal(0.0, 1.5, size=(2, len(bundle.genes))).astype(np.float32),
+        landmark_mask=np.ones(len(bundle.genes), dtype=bool),
+        measured_mask=np.ones(len(bundle.genes), dtype=bool),
+        n_landmark_mapped=len(bundle.genes),
+        n_total_mapped=len(bundle.genes),
+        quarantined_audit_arm=True,
+    )
+    save_l1000_hcc15_audit_bundle(good_l1k, tier2_dir / "tier2_l1000_hcc15_audit.npz")
+
+    # First full Phase B run builds pretrained sweep + fresh B5
+    summary1 = mod.run_week3_baselines(mod.build_arg_parser().parse_args(base_cli))
+    assert summary1["b5_lincs_cmap"]["n_ref_signatures"] == 2
+    df_base = pd.read_csv(metrics_dir / "tier2_baselines_per_contrast.csv")
+    b5_chem = df_base[(df_base["method"] == "B5_lincs_cmap") & (df_base["stratum"] == "in_vitro_chemical")]
+    assert not b5_chem.empty
+    assert (b5_chem["top50_dir_match"] > 0.0).any()
+
+    # Second run with --reuse-pretrained-sweep skips sweep recompute but still overwrites B5 + stats
+    sweep_called = {"count": 0}
+    orig_sweep = mod.sweep_pretrained_decoders
+
+    def _counting_sweep(*a, **kw):
+        sweep_called["count"] += 1
+        return orig_sweep(*a, **kw)
+
+    monkeypatch.setattr(mod, "sweep_pretrained_decoders", _counting_sweep)
+    # Overwrite baselines CSV with stale zeros again to prove --reuse-pretrained-sweep refreshes it
+    pd.DataFrame(
+        [{"method": "B5_lincs_cmap", "contrast_id": "C1", "stratum": "in_vitro_chemical", "pearson_delta": 0.0, "top50_dir_match": 0.0}]
+    ).to_csv(metrics_dir / "tier2_baselines_per_contrast.csv", index=False)
+
+    summary2 = mod.run_week3_baselines(
+        mod.build_arg_parser().parse_args(base_cli + ["--reuse-pretrained-sweep"])
+    )
+    assert sweep_called["count"] == 0
+    assert summary2["reused_pretrained_sweep"] is True
+    df_stratum = pd.read_csv(metrics_dir / "tier2_benchmark_by_stratum.csv")
+    b5_overall = df_stratum[
+        (df_stratum["method"] == "B5_lincs_cmap") & (df_stratum["stratum"] == "overall_unseen_primary")
+    ]
+    assert len(b5_overall) == 1
+    assert float(b5_overall["top50_dir_match_mean"].iloc[0]) > 0.0
+    df_paired = pd.read_csv(metrics_dir / "tier2_paired_stats_vs_baselines.csv")
+    assert "B5_lincs_cmap" in set(df_paired["comparator_method"])

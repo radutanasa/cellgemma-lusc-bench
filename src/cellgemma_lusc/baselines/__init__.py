@@ -14,6 +14,7 @@ from cellgemma_lusc.baselines.lincs_cmap import (
     LINCSCMapBaseline,
     load_l1000_pert_smiles,
     tanimoto_similarity_batch,
+    validate_b5_not_stale_zeros,
 )
 from cellgemma_lusc.baselines.mean_shift import (
     predict_cv_mean_shift,
@@ -75,5 +76,6 @@ __all__ = [
     "run_tier2_mean_shift_cv",
     "smiles_to_fingerprint",
     "tanimoto_similarity_batch",
+    "validate_b5_not_stale_zeros",
     "verify_fold_zero_leakage",
 ]
