@@ -336,3 +336,18 @@ def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypa
     assert float(b5_overall["top50_dir_match_mean"].iloc[0]) > 0.0
     df_paired = pd.read_csv(metrics_dir / "tier2_paired_stats_vs_baselines.csv")
     assert "B5_lincs_cmap" in set(df_paired["comparator_method"])
+
+    # Third run with --reuse-pretrained-sweep --only-refresh-b5 skips B3 MLP & sweep, refreshes B5
+    mlp_called = {"count": 0}
+    monkeypatch.setattr(
+        mod,
+        "run_residual_mlp_tier2_cv",
+        lambda *a, **kw: mlp_called.__setitem__("count", mlp_called["count"] + 1),
+    )
+    summary3 = mod.run_week3_baselines(
+        mod.build_arg_parser().parse_args(base_cli + ["--reuse-pretrained-sweep", "--only-refresh-b5"])
+    )
+    assert mlp_called["count"] == 0
+    assert summary3["only_refreshed_b5"] is True
+    df_base3 = pd.read_csv(metrics_dir / "tier2_baselines_per_contrast.csv")
+    assert {"B1_zero_delta", "B3_residual_mlp_loso", "B5_lincs_cmap"} <= set(df_base3["method"])

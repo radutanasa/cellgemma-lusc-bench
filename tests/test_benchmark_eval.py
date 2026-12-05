@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import sys
+import types
+
 import numpy as np
+import pandas as pd
 import pytest
 
 from cellgemma_lusc.evaluation.benchmark_eval import (
+    GSEAPrerankCache,
     benjamini_hochberg_adjust,
     binary_pr_auc,
     binary_roc_auc,
     bootstrap_mean_ci,
+    clear_gsea_caches,
     cliffs_delta,
     compute_pathway_gsea_metrics,
     evaluate_method_contrasts,
@@ -246,3 +252,129 @@ def test_bootstrap_wilcoxon_bh_cliffs_and_quarantine_isolation():
     assert cliffs_delta([5, 6, 7], [1, 2, 3]) == pytest.approx(1.0)
     adj = benjamini_hochberg_adjust([0.01, 0.04, np.nan, 0.50])
     assert adj[0] <= adj[1] <= adj[3] and np.isnan(adj[2])
+
+
+def test_gsea_library_cache_nes_reuse_and_constant_zero_short_circuit(monkeypatch):
+    """Verify Enrichr library caching, exact-content NES reuse, and zero-pred short-circuit."""
+    clear_gsea_caches()
+    genes = [f"G{i}" for i in range(80)]
+    mock_libraries = {
+        "MSigDB_Hallmark_2020": {f"H{k}": genes[k * 8 : k * 8 + 8] for k in range(5)},
+        "Reactome_2022": {f"R{k}": genes[k * 8 : k * 8 + 8] for k in range(5)},
+    }
+    counters = {"get_library": 0, "prerank": 0, "received_dicts": 0}
+
+    fake_gp = types.ModuleType("gseapy")
+
+    def _fake_get_library(name: str, organism: str = "Human"):
+        counters["get_library"] += 1
+        return {k: list(v) for k, v in mock_libraries[name].items()}
+
+    def _fake_prerank(
+        rnk,
+        gene_sets,
+        min_size=5,
+        max_size=500,
+        permutation_num=100,
+        outdir=None,
+        seed=42,
+        verbose=False,
+        threads=4,
+    ):
+        counters["prerank"] += 1
+        assert isinstance(gene_sets, dict), "Expected pre-resolved gene_sets dict, not raw string"
+        counters["received_dicts"] += 1
+        rows = []
+        for term, members in gene_sets.items():
+            sub = rnk.loc[[m for m in members if m in rnk.index]]
+            rows.append({"Term": term, "NES": float(sub.mean()) if len(sub) else 0.0})
+        return types.SimpleNamespace(res2d=pd.DataFrame(rows))
+
+    fake_gp.get_library = _fake_get_library
+    fake_gp.prerank = _fake_prerank
+    monkeypatch.setitem(sys.modules, "gseapy", fake_gp)
+
+    rng = np.random.default_rng(7)
+    trues = rng.normal(0.0, 1.0, size=(3, 80)).astype(np.float32)
+    cids = ["C1", "C2", "C3"]
+    strata = ["in_vitro_chemical"] * 3
+
+    cache = GSEAPrerankCache()
+
+    # 1. Constant-zero method (B1_zero_delta): 0 prerank calls (must NOT run true_delta GSEA!)
+    rows_zero = evaluate_method_contrasts(
+        method_name="B1_zero_delta",
+        contrast_ids=cids,
+        pred_deltas=np.zeros_like(trues),
+        true_deltas=trues,
+        strata=strata,
+        genes=genes,
+        hallmark_gene_sets="MSigDB_Hallmark_2020",
+        reactome_gene_sets="Reactome_2022",
+        gsea_cache=cache,
+    )
+    assert counters["prerank"] == 0
+    assert counters["get_library"] == 0
+    assert all(r["hallmark_gsea_backend"] == "constant_vector" for r in rows_zero)
+    assert all(np.isnan(r["hallmark_nes_pearson"]) for r in rows_zero)
+
+    # 2. Method with identical pred_delta across all 3 contrasts (like fold-constant Mean-Shift):
+    #    1 unique pred + 3 unique trues = 4 vectors * 2 libs = 8 prerank calls (instead of 12)
+    shared_pred = rng.normal(0.0, 1.0, size=80).astype(np.float32)
+    preds_shared = np.stack([shared_pred, shared_pred, shared_pred], axis=0)
+    rows_m1 = evaluate_method_contrasts(
+        method_name="B2_shared",
+        contrast_ids=cids,
+        pred_deltas=preds_shared,
+        true_deltas=trues,
+        strata=strata,
+        genes=genes,
+        hallmark_gene_sets="MSigDB_Hallmark_2020",
+        reactome_gene_sets="Reactome_2022",
+        gsea_cache=cache,
+    )
+    assert counters["get_library"] == 2  # Hallmark once + Reactome once
+    assert counters["prerank"] == 8  # (1 unique pred + 3 unique trues) * 2 libs
+    assert counters["received_dicts"] == 8
+
+    # 3. Second method with 3 new pred_deltas sharing the same 3 true_deltas:
+    #    Only 3 new preds * 2 libs = 6 additional prerank calls (true_deltas 100% cached!)
+    preds_m2 = (trues * 0.8 + rng.normal(0.0, 0.1, size=trues.shape)).astype(np.float32)
+    rows_m2_cached = evaluate_method_contrasts(
+        method_name="M2",
+        contrast_ids=cids,
+        pred_deltas=preds_m2,
+        true_deltas=trues,
+        strata=strata,
+        genes=genes,
+        hallmark_gene_sets="MSigDB_Hallmark_2020",
+        reactome_gene_sets="Reactome_2022",
+        gsea_cache=cache,
+    )
+    assert counters["get_library"] == 2  # Still 2!
+    assert counters["prerank"] == 14  # 8 + 6
+    stats = cache.stats()
+    assert stats["cached_libraries"] == 2
+    assert stats["hits"] >= 10  # 4 pred repeats + 6 true repeats
+    assert stats["skipped_constant"] == 6  # 3 contrasts * 2 libs for B1_zero_delta
+
+    # 4. Exact numerical equivalence vs completely fresh uncached evaluation
+    clear_gsea_caches()
+    rows_m2_fresh = evaluate_method_contrasts(
+        method_name="M2",
+        contrast_ids=cids,
+        pred_deltas=preds_m2,
+        true_deltas=trues,
+        strata=strata,
+        genes=genes,
+        hallmark_gene_sets="MSigDB_Hallmark_2020",
+        reactome_gene_sets="Reactome_2022",
+        gsea_cache=GSEAPrerankCache(),
+    )
+    for r_c, r_f in zip(rows_m2_cached, rows_m2_fresh):
+        assert r_c["hallmark_nes_pearson"] == pytest.approx(r_f["hallmark_nes_pearson"], abs=1e-12)
+        assert r_c["reactome_nes_pearson"] == pytest.approx(r_f["reactome_nes_pearson"], abs=1e-12)
+        assert r_c["hallmark_top10_jaccard"] == pytest.approx(r_f["hallmark_top10_jaccard"], abs=1e-12)
+        assert r_c["reactome_top10_jaccard"] == pytest.approx(r_f["reactome_top10_jaccard"], abs=1e-12)
+    assert rows_m1[0]["hallmark_gsea_backend"] == "gseapy"
+    clear_gsea_caches()

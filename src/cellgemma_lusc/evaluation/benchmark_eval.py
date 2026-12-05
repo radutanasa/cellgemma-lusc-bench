@@ -16,6 +16,11 @@ Implements every metric family from Plan §3.2 on the canonical intersected prot
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import logging
+import os
+from collections import OrderedDict
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -204,6 +209,123 @@ def calibration_error_metrics(
 # ---------------------------------------------------------------------------
 
 
+class GSEAPrerankCache:
+    """In-memory cache for pre-resolved Enrichr gene-set libraries and exact-content prerank NES.
+
+    Caches:
+    - `library_cache`: `{library_name -> {term -> [genes...]}}` fetched once via `gp.get_library`.
+    - `nes_cache`: bounded LRU `{content_key -> (nes_map, backend)}` keyed by gene list hash,
+      library key, vector dtype + SHA-256, permutation count, size bounds, and RNG seed.
+      Automatically deduplicates ground-truth `true_delta` NES across methods and repeated
+      `pred_delta` vectors (e.g. fold-constant Mean-Shift or repeated-drug LINCS CMap).
+    """
+
+    def __init__(self, max_entries: int = 8192) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.library_cache: dict[str, dict[str, list[str]]] = {}
+        self.nes_cache: OrderedDict[tuple[Any, ...], tuple[dict[str, float], str]] = OrderedDict()
+        self.hits: int = 0
+        self.misses: int = 0
+        self.skipped_constant: int = 0
+
+    def get_nes(self, key: tuple[Any, ...]) -> tuple[dict[str, float], str] | None:
+        val = self.nes_cache.get(key)
+        if val is None:
+            return None
+        self.nes_cache.move_to_end(key)
+        self.hits += 1
+        return val
+
+    def put_nes(self, key: tuple[Any, ...], value: tuple[dict[str, float], str]) -> None:
+        self.misses += 1
+        self.nes_cache[key] = value
+        self.nes_cache.move_to_end(key)
+        while len(self.nes_cache) > self.max_entries:
+            self.nes_cache.popitem(last=False)
+
+    def clear(self) -> None:
+        self.library_cache.clear()
+        self.nes_cache.clear()
+        self.hits = 0
+        self.misses = 0
+        self.skipped_constant = 0
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "hits": int(self.hits),
+            "misses": int(self.misses),
+            "skipped_constant": int(self.skipped_constant),
+            "cached_entries": len(self.nes_cache),
+            "cached_libraries": len(self.library_cache),
+        }
+
+
+_DEFAULT_GSEA_CACHE = GSEAPrerankCache()
+
+
+def clear_gsea_caches() -> None:
+    """Clear module-level GSEA gene-set library and NES caches (primarily for tests)."""
+    _DEFAULT_GSEA_CACHE.clear()
+
+
+def _hash_gene_sets_mapping(gene_sets: Mapping[str, Sequence[str]]) -> str:
+    h = hashlib.sha256()
+    for term in sorted(gene_sets.keys()):
+        h.update(str(term).encode("utf-8"))
+        h.update(b"\x00")
+        members = sorted({str(g).upper() for g in gene_sets[term]})
+        h.update("\x1f".join(members).encode("utf-8"))
+        h.update(b"\n")
+    return f"dict:{h.hexdigest()[:24]}"
+
+
+def resolve_gsea_gene_sets(
+    gene_sets: str | Mapping[str, Sequence[str]],
+    *,
+    organism: str = "Human",
+    prefer_gseapy: bool = True,
+    gsea_cache: GSEAPrerankCache | None = None,
+) -> tuple[dict[str, list[str]] | str, str]:
+    """Pre-resolve string Enrichr library names once via `gp.get_library` and cache as a dict.
+
+    Returns `(resolved_gene_sets, library_cache_key)`. When `gene_sets` is already a `Mapping`,
+    returns a normalized dict copy and a deterministic content hash. If `gseapy` is absent or
+    `gp.get_library` is unavailable (e.g., local GMT path or offline test mock), cleanly falls
+    back to returning the raw string so downstream callers stay backward-compatible.
+    """
+    if isinstance(gene_sets, Mapping):
+        resolved_dict = {str(k): [str(g) for g in v] for k, v in gene_sets.items()}
+        return resolved_dict, _hash_gene_sets_mapping(resolved_dict)
+
+    lib_name = str(gene_sets).strip()
+    cache_obj = gsea_cache if isinstance(gsea_cache, GSEAPrerankCache) else _DEFAULT_GSEA_CACHE
+    cache_id = f"{organism}:{lib_name}"
+
+    if cache_id in cache_obj.library_cache:
+        return cache_obj.library_cache[cache_id], f"lib:{cache_id}"
+    if cache_id in _DEFAULT_GSEA_CACHE.library_cache:
+        lib = _DEFAULT_GSEA_CACHE.library_cache[cache_id]
+        cache_obj.library_cache[cache_id] = lib
+        return lib, f"lib:{cache_id}"
+
+    if prefer_gseapy and not os.path.isfile(lib_name):
+        try:
+            import gseapy as gp  # type: ignore[import-not-found]
+
+            get_lib = getattr(gp, "get_library", None)
+            if callable(get_lib):
+                raw_lib = get_lib(name=lib_name, organism=organism)
+                if isinstance(raw_lib, Mapping) and len(raw_lib) > 0:
+                    resolved = {str(k): [str(g) for g in v] for k, v in raw_lib.items()}
+                    cache_obj.library_cache[cache_id] = resolved
+                    _DEFAULT_GSEA_CACHE.library_cache[cache_id] = resolved
+                    return resolved, f"lib:{cache_id}"
+        except Exception:
+            pass
+
+    return lib_name, f"str:{lib_name}"
+
+
 def _weighted_ks_enrichment_scores(
     genes: Sequence[str],
     scores: np.ndarray,
@@ -251,6 +373,16 @@ def _weighted_ks_enrichment_scores(
     return out
 
 
+def _gseapy_prerank_supports_threads(prerank_fn: Any) -> bool:
+    try:
+        sig = inspect.signature(prerank_fn)
+    except (TypeError, ValueError):
+        return False
+    return "threads" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def _run_prerank_nes(
     genes: Sequence[str],
     scores: np.ndarray,
@@ -261,27 +393,89 @@ def _run_prerank_nes(
     permutation_num: int = 100,
     seed: int = 42,
     prefer_gseapy: bool = True,
+    threads: int | None = None,
+    gsea_cache: GSEAPrerankCache | dict[Any, Any] | None = None,
 ) -> tuple[dict[str, float], str]:
-    """Run preranked GSEA via `gseapy.prerank` when available, else pure-NumPy weighted-KS."""
+    """Run preranked GSEA via `gseapy.prerank` when available, else pure-NumPy weighted-KS.
+
+    Uses pre-resolved Enrichr gene-set dicts and exact-content NES caching so identical
+    ground-truth or repeated predicted vectors execute `gp.prerank` only once while preserving
+    bit-for-bit identical NES values.
+    """
     vec = np.asarray(scores, dtype=np.float64).ravel()
     if vec.size != len(genes) or np.std(vec) <= 1e-12:
+        if isinstance(gsea_cache, GSEAPrerankCache):
+            gsea_cache.skipped_constant += 1
+        elif gsea_cache is None:
+            _DEFAULT_GSEA_CACHE.skipped_constant += 1
         return {}, "constant_vector"
+
+    cache_obj = (
+        gsea_cache
+        if isinstance(gsea_cache, GSEAPrerankCache)
+        else (_DEFAULT_GSEA_CACHE if gsea_cache is None else None)
+    )
+    resolved_sets, lib_key = resolve_gsea_gene_sets(
+        gene_sets,
+        prefer_gseapy=prefer_gseapy,
+        gsea_cache=cache_obj,
+    )
+
+    genes_upper = [str(g).upper() for g in genes]
+    genes_hash = hashlib.sha256("\n".join(genes_upper).encode("utf-8")).hexdigest()[:24]
+    vec_canon = np.ascontiguousarray(vec + 0.0, dtype=np.float64)
+    vec_hash = hashlib.sha256(vec_canon.tobytes()).hexdigest()
+    cache_key = (
+        genes_hash,
+        lib_key,
+        str(vec_canon.dtype),
+        vec_hash,
+        int(permutation_num),
+        int(min_size),
+        int(max_size),
+        int(seed),
+        bool(prefer_gseapy),
+    )
+
+    if cache_obj is not None:
+        cached = cache_obj.get_nes(cache_key)
+        if cached is not None:
+            return cached
+    elif isinstance(gsea_cache, dict) and cache_key in gsea_cache:
+        return gsea_cache[cache_key]
+
+    result: tuple[dict[str, float], str] | None = None
 
     if prefer_gseapy:
         try:
             import gseapy as gp  # type: ignore[import-not-found]
 
-            rnk = pd.Series(vec, index=[str(g).upper() for g in genes]).sort_values(ascending=False)
-            pre = gp.prerank(
-                rnk=rnk,
-                gene_sets=gene_sets if isinstance(gene_sets, str) else dict(gene_sets),
-                min_size=int(min_size),
-                max_size=int(max_size),
-                permutation_num=int(permutation_num),
-                outdir=None,
-                seed=int(seed),
-                verbose=False,
-            )
+            rnk = pd.Series(vec_canon, index=genes_upper).sort_values(ascending=False)
+            prerank_kwargs: dict[str, Any] = {
+                "rnk": rnk,
+                "gene_sets": (
+                    resolved_sets if isinstance(resolved_sets, str) else dict(resolved_sets)
+                ),
+                "min_size": int(min_size),
+                "max_size": int(max_size),
+                "permutation_num": int(permutation_num),
+                "outdir": None,
+                "seed": int(seed),
+                "verbose": False,
+            }
+            if _gseapy_prerank_supports_threads(gp.prerank):
+                prerank_kwargs["threads"] = max(
+                    1, int(threads if threads is not None else (os.cpu_count() or 4))
+                )
+
+            # Suppress repetitive per-call gseapy WARNING spam about tied ranks without hiding errors
+            prev_disable = logging.root.manager.disable
+            logging.disable(logging.WARNING)
+            try:
+                pre = gp.prerank(**prerank_kwargs)
+            finally:
+                logging.disable(prev_disable)
+
             res_df = pre.res2d
             nes_col = "NES" if "NES" in res_df.columns else "nes"
             term_col = "Term" if "Term" in res_df.columns else res_df.columns[0]
@@ -290,23 +484,30 @@ def _run_prerank_nes(
                 val = pd.to_numeric(row[nes_col], errors="coerce")
                 if np.isfinite(val):
                     nes_map[str(row[term_col])] = float(val)
-            return nes_map, "gseapy"
+            result = (nes_map, "gseapy")
         except ImportError:
             pass
         except Exception:
             pass
 
-    if isinstance(gene_sets, Mapping):
-        nes_map = _weighted_ks_enrichment_scores(
-            genes=genes,
-            scores=vec,
-            gene_sets=gene_sets,
-            min_size=min_size,
-            max_size=max_size,
-        )
-        return nes_map, "numpy_weighted_ks_fallback"
+    if result is None:
+        if isinstance(resolved_sets, Mapping):
+            nes_map = _weighted_ks_enrichment_scores(
+                genes=genes_upper,
+                scores=vec_canon,
+                gene_sets=resolved_sets,
+                min_size=min_size,
+                max_size=max_size,
+            )
+            result = (nes_map, "numpy_weighted_ks_fallback")
+        else:
+            result = ({}, "unavailable")
 
-    return {}, "unavailable"
+    if cache_obj is not None:
+        cache_obj.put_nes(cache_key, result)
+    elif isinstance(gsea_cache, dict):
+        gsea_cache[cache_key] = result
+    return result
 
 
 def compute_pathway_gsea_metrics(
@@ -322,6 +523,8 @@ def compute_pathway_gsea_metrics(
     permutation_num: int = 100,
     seed: int = 42,
     prefer_gseapy: bool = True,
+    threads: int | None = None,
+    gsea_cache: GSEAPrerankCache | dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare preranked Hallmark & Reactome NES between predicted and observed LFC vectors."""
     out: dict[str, Any] = {}
@@ -344,7 +547,18 @@ def compute_pathway_gsea_metrics(
             permutation_num=permutation_num,
             seed=seed,
             prefer_gseapy=prefer_gseapy,
+            threads=threads,
+            gsea_cache=gsea_cache,
         )
+        # Short-circuit: if predicted vector is constant/unavailable, shared pathways are empty
+        if not pred_nes:
+            out[f"{prefix}_gsea_backend"] = b_p
+            out[f"{prefix}_n_pathways"] = 0
+            out[f"{prefix}_nes_pearson"] = float("nan")
+            out[f"{prefix}_nes_spearman"] = float("nan")
+            out[f"{prefix}_top{top_k_pathways}_jaccard"] = float("nan")
+            continue
+
         true_nes, b_t = _run_prerank_nes(
             genes,
             true_delta,
@@ -354,6 +568,8 @@ def compute_pathway_gsea_metrics(
             permutation_num=permutation_num,
             seed=seed,
             prefer_gseapy=prefer_gseapy,
+            threads=threads,
+            gsea_cache=gsea_cache,
         )
         shared = sorted(set(pred_nes.keys()) & set(true_nes.keys()))
         out[f"{prefix}_gsea_backend"] = b_p if b_p == b_t else f"{b_p}/{b_t}"
@@ -407,6 +623,8 @@ def evaluate_single_contrast(
     reactome_gene_sets: str | Mapping[str, Sequence[str]] | None = None,
     gsea_seed: int = 42,
     prefer_gseapy: bool = True,
+    gsea_threads: int | None = None,
+    gsea_cache: GSEAPrerankCache | dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute every Plan §3.2 metric family for one perturbation contrast."""
     p_full = np.asarray(pred_delta, dtype=np.float64).ravel()
@@ -511,6 +729,8 @@ def evaluate_single_contrast(
             reactome_gene_sets=reactome_gene_sets,
             seed=gsea_seed,
             prefer_gseapy=prefer_gseapy,
+            threads=gsea_threads,
+            gsea_cache=gsea_cache,
         )
         metrics.update(gsea)
 
@@ -535,6 +755,9 @@ def evaluate_method_contrasts(
     hallmark_gene_sets: str | Mapping[str, Sequence[str]] | None = None,
     reactome_gene_sets: str | Mapping[str, Sequence[str]] | None = None,
     prefer_gseapy: bool = True,
+    gsea_seed: int = 42,
+    gsea_threads: int | None = None,
+    gsea_cache: GSEAPrerankCache | dict[Any, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate one method across a batch of contrasts with strict stratum/quarantine tags."""
     preds = np.asarray(pred_deltas, dtype=np.float32)
@@ -557,8 +780,10 @@ def evaluate_method_contrasts(
             genes=genes,
             hallmark_gene_sets=hallmark_gene_sets,
             reactome_gene_sets=reactome_gene_sets,
-            gsea_seed=42 + i,
+            gsea_seed=gsea_seed,
             prefer_gseapy=prefer_gseapy,
+            gsea_threads=gsea_threads,
+            gsea_cache=gsea_cache,
         )
         row: dict[str, Any] = {
             "method": str(method_name),

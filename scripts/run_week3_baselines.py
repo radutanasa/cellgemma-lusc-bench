@@ -19,6 +19,7 @@ import importlib
 import json
 import os
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
@@ -79,6 +80,7 @@ from cellgemma_lusc.evaluation.benchmark_eval import (  # noqa: E402
     DEFAULT_BOOTSTRAP_N,
     DEFAULT_HALLMARK_LIBRARY,
     DEFAULT_REACTOME_LIBRARY,
+    GSEAPrerankCache,
     evaluate_method_contrasts,
     paired_method_comparisons,
     summarize_benchmark_by_stratum,
@@ -181,6 +183,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in: reuse existing tier2_pretrained_decoder_sweep.csv from Drive (B5-independent) "
             "while still recomputing and overwriting B1-B5 baselines, stratum summary, and paired stats."
+        ),
+    )
+    parser.add_argument(
+        "--only-refresh-b5",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WEEK3_ONLY_REFRESH_B5", False),
+        help=(
+            "Opt-in: keep existing B1-B4 rows in tier2_baselines_per_contrast.csv and recompute "
+            "only B5_lincs_cmap + all downstream summary/paired-stats CSVs."
         ),
     )
     parser.add_argument("--mlp-epochs", type=int, default=_env_int("WEEK3_MLP_EPOCHS", 100))
@@ -328,6 +339,11 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
 
     hallmark_gs = DEFAULT_HALLMARK_LIBRARY if args.run_gsea else None
     reactome_gs = DEFAULT_REACTOME_LIBRARY if args.run_gsea else None
+    gsea_cache = GSEAPrerankCache()
+
+    def _mean_finite(rows_in: Sequence[dict[str, Any]], key: str) -> str:
+        vals = [float(r[key]) for r in rows_in if key in r and np.isfinite(float(r[key]))]
+        return f"{float(np.mean(vals)):.4f}" if vals else "N/A"
 
     mlp_cfg = ResidualMLPConfig(
         hidden_dim=args.mlp_hidden_dim,
@@ -430,7 +446,9 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
             hcc15_ctrl_expr=hcc15_ctrl if hcc15_ckpt_path.is_file() else None,
             hcc15_checkpoint_path_or_records=hcc15_ckpt_path if hcc15_ckpt_path.is_file() else None,
         )
-        for (dec_name, view), run_pred in sweep["unseen_runs"].items():
+        n_unseen_runs = len(sweep["unseen_runs"])
+        for run_idx, ((dec_name, view), run_pred) in enumerate(sweep["unseen_runs"].items(), start=1):
+            t_eval = time.perf_counter()
             method_label = f"cellgemma_{dec_name}__{view}"
             rows = evaluate_method_contrasts(
                 method_name=method_label,
@@ -447,9 +465,23 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
                 genes=run_pred.genes,
                 hallmark_gene_sets=hallmark_gs,
                 reactome_gene_sets=reactome_gs,
+                gsea_cache=gsea_cache,
             )
             sweep_rows.extend(rows)
             all_per_contrast_rows.extend(rows)
+            dt_eval = time.perf_counter() - t_eval
+            g_msg = (
+                f" | hallmark_r={_mean_finite(rows, 'hallmark_nes_pearson')}"
+                f" | reactome_r={_mean_finite(rows, 'reactome_nes_pearson')}"
+                f" | gsea_cache={gsea_cache.stats()}"
+                if args.run_gsea
+                else ""
+            )
+            print(
+                f"[sweep {run_idx}/{n_unseen_runs}] {method_label} | {dt_eval:.1f}s | "
+                f"r={_mean_finite(rows, 'pearson_delta')}{g_msg}",
+                flush=True,
+            )
 
         for dec_name, audit_pred in sweep["audit_arm_runs"].items():
             method_label = f"cellgemma_{dec_name}__l1000_audit"
@@ -484,50 +516,78 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
     feat_dir = tier2_dir / "features"
     fp_cache = feat_dir / "tier2_drug_morgan_ecfp4_2048.npz"
     esm2_cache = feat_dir / "tier2_genetic_esm2_embeddings.npz"
+    baselines_csv_path = paths.metrics_dir / "tier2_baselines_per_contrast.csv"
 
-    baseline_preds: dict[str, np.ndarray] = {
-        "B1_zero_delta": predict_zero_delta(n_contrasts, n_genes),
-        "B2_mean_shift_loso": run_tier2_mean_shift_cv(bundle, cv_scheme="loso")["pred_deltas"],
-        "B2_mean_shift_loco": run_tier2_mean_shift_cv(bundle, cv_scheme="loco")["pred_deltas"],
-    }
-    if tahoe_mean_delta is not None:
-        baseline_preds["B2_mean_shift_pretrained_tahoe"] = predict_pretrained_mean_shift(
-            bundle.ctrl_log2_cpm_matrix(), bundle.genes, tahoe_mean_delta
+    baseline_preds: dict[str, np.ndarray] = {}
+    preserved_baseline_rows: list[dict[str, Any]] = []
+    did_only_refresh_b5 = False
+
+    if args.only_refresh_b5 and baselines_csv_path.is_file():
+        existing_base_df = pd.read_csv(baselines_csv_path)
+        non_b5_df = existing_base_df[existing_base_df["method"].astype(str) != "B5_lincs_cmap"]
+        if not non_b5_df.empty:
+            preserved_baseline_rows = non_b5_df.to_dict(orient="records")
+            did_only_refresh_b5 = True
+            print(
+                f"[baselines] --only-refresh-b5 active: keeping {len(preserved_baseline_rows)} "
+                f"existing B1-B4 rows from {baselines_csv_path}; recomputing B5_lincs_cmap only.",
+                flush=True,
+            )
+
+    if not did_only_refresh_b5:
+        baseline_preds.update(
+            {
+                "B1_zero_delta": predict_zero_delta(n_contrasts, n_genes),
+                "B2_mean_shift_loso": run_tier2_mean_shift_cv(bundle, cv_scheme="loso")[
+                    "pred_deltas"
+                ],
+                "B2_mean_shift_loco": run_tier2_mean_shift_cv(bundle, cv_scheme="loco")[
+                    "pred_deltas"
+                ],
+            }
         )
+        if tahoe_mean_delta is not None:
+            baseline_preds["B2_mean_shift_pretrained_tahoe"] = predict_pretrained_mean_shift(
+                bundle.ctrl_log2_cpm_matrix(), bundle.genes, tahoe_mean_delta
+            )
 
-    mlp_loso = run_residual_mlp_tier2_cv(
-        bundle,
-        cv_scheme="loso",
-        drug_fp_cache_path=fp_cache if fp_cache.is_file() else None,
-        esm2_cache_path=esm2_cache if esm2_cache.is_file() else None,
-        config=mlp_cfg,
-    )
-    mlp_loco = run_residual_mlp_tier2_cv(
-        bundle,
-        cv_scheme="loco",
-        drug_fp_cache_path=fp_cache if fp_cache.is_file() else None,
-        esm2_cache_path=esm2_cache if esm2_cache.is_file() else None,
-        config=mlp_cfg,
-    )
-    baseline_preds["B3_residual_mlp_loso"] = mlp_loso["pred_deltas"]
-    baseline_preds["B3_residual_mlp_loco"] = mlp_loco["pred_deltas"]
+        t_b3 = time.perf_counter()
+        mlp_loso = run_residual_mlp_tier2_cv(
+            bundle,
+            cv_scheme="loso",
+            drug_fp_cache_path=fp_cache if fp_cache.is_file() else None,
+            esm2_cache_path=esm2_cache if esm2_cache.is_file() else None,
+            config=mlp_cfg,
+        )
+        mlp_loco = run_residual_mlp_tier2_cv(
+            bundle,
+            cv_scheme="loco",
+            drug_fp_cache_path=fp_cache if fp_cache.is_file() else None,
+            esm2_cache_path=esm2_cache if esm2_cache.is_file() else None,
+            config=mlp_cfg,
+        )
+        baseline_preds["B3_residual_mlp_loso"] = mlp_loso["pred_deltas"]
+        baseline_preds["B3_residual_mlp_loco"] = mlp_loco["pred_deltas"]
+        print(f"[baselines] B3_residual_mlp LOSO+LOCO finished in {time.perf_counter() - t_b3:.1f}s", flush=True)
 
-    rh_loso = run_rhaister_tier2_cv(
-        bundle,
-        cv_scheme="loso",
-        drug_fp_cache_path=str(fp_cache) if fp_cache.is_file() else None,
-        esm2_cache_path=str(esm2_cache) if esm2_cache.is_file() else None,
-        config=RhaisterConfig(),
-    )
-    rh_loco = run_rhaister_tier2_cv(
-        bundle,
-        cv_scheme="loco",
-        drug_fp_cache_path=str(fp_cache) if fp_cache.is_file() else None,
-        esm2_cache_path=str(esm2_cache) if esm2_cache.is_file() else None,
-        config=RhaisterConfig(),
-    )
-    baseline_preds["B4_rhaister_loso"] = rh_loso["pred_deltas"]
-    baseline_preds["B4_rhaister_loco"] = rh_loco["pred_deltas"]
+        t_b4 = time.perf_counter()
+        rh_loso = run_rhaister_tier2_cv(
+            bundle,
+            cv_scheme="loso",
+            drug_fp_cache_path=str(fp_cache) if fp_cache.is_file() else None,
+            esm2_cache_path=str(esm2_cache) if esm2_cache.is_file() else None,
+            config=RhaisterConfig(),
+        )
+        rh_loco = run_rhaister_tier2_cv(
+            bundle,
+            cv_scheme="loco",
+            drug_fp_cache_path=str(fp_cache) if fp_cache.is_file() else None,
+            esm2_cache_path=str(esm2_cache) if esm2_cache.is_file() else None,
+            config=RhaisterConfig(),
+        )
+        baseline_preds["B4_rhaister_loso"] = rh_loso["pred_deltas"]
+        baseline_preds["B4_rhaister_loco"] = rh_loco["pred_deltas"]
+        print(f"[baselines] B4_rhaister LOSO+LOCO finished in {time.perf_counter() - t_b4:.1f}s", flush=True)
 
     b5_diagnostics: dict[str, Any] | None = None
     if l1000_cmap is not None and l1000_cmap.genes == [g.upper() for g in bundle.genes]:
@@ -545,8 +605,11 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
         }
         print(f"[b5] Tier 2 B5_lincs_cmap match types: {match_counts}", flush=True)
 
-    baseline_rows: list[dict[str, Any]] = []
-    for m_name, preds in baseline_preds.items():
+    baseline_rows: list[dict[str, Any]] = list(preserved_baseline_rows)
+    all_per_contrast_rows.extend(preserved_baseline_rows)
+    n_base_methods = len(baseline_preds)
+    for m_idx, (m_name, preds) in enumerate(baseline_preds.items(), start=1):
+        t_eval = time.perf_counter()
         rows = evaluate_method_contrasts(
             method_name=m_name,
             contrast_ids=bundle.contrast_ids,
@@ -562,14 +625,26 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
             genes=bundle.genes,
             hallmark_gene_sets=hallmark_gs,
             reactome_gene_sets=reactome_gs,
+            gsea_cache=gsea_cache,
         )
         baseline_rows.extend(rows)
         all_per_contrast_rows.extend(rows)
+        dt_eval = time.perf_counter() - t_eval
+        g_msg = (
+            f" | hallmark_r={_mean_finite(rows, 'hallmark_nes_pearson')}"
+            f" | reactome_r={_mean_finite(rows, 'reactome_nes_pearson')}"
+            f" | gsea_cache={gsea_cache.stats()}"
+            if args.run_gsea
+            else ""
+        )
+        print(
+            f"[baselines {m_idx}/{n_base_methods}] {m_name} | {dt_eval:.1f}s | "
+            f"r={_mean_finite(rows, 'pearson_delta')}{g_msg}",
+            flush=True,
+        )
 
     validate_b5_not_stale_zeros(baseline_rows)
-    pd.DataFrame(baseline_rows).to_csv(
-        paths.metrics_dir / "tier2_baselines_per_contrast.csv", index=False
-    )
+    pd.DataFrame(baseline_rows).to_csv(baselines_csv_path, index=False)
 
     # 4. Stratum summary with 10,000x bootstrap 95% CIs + paired Wilcoxon BH-FDR
     validate_b5_not_stale_zeros(all_per_contrast_rows)
@@ -602,9 +677,11 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
         "methods_evaluated": available_methods,
         "n_bootstrap": args.n_boot,
         "run_gsea": bool(args.run_gsea),
+        "gsea_cache_stats": gsea_cache.stats() if args.run_gsea else None,
         "reused_pretrained_sweep": bool(
             args.reuse_pretrained_sweep and sweep_csv_path.is_file() and not hcc15_ckpt_path.is_file()
         ),
+        "only_refreshed_b5": did_only_refresh_b5,
         "b5_lincs_cmap": b5_diagnostics,
         "gate3_tier1": gate3_report,
         "outputs": {
