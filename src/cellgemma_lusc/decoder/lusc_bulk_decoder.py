@@ -557,32 +557,77 @@ def _build_training_tensors_for_indices(
                 base_chunks.append(baseline[g_idxs])
                 targ_chunks.append(target_res[g_idxs])
         else:
-            # Ground-truth ranked residual list (for exposure-bias ablation)
+            # Ground-truth ranked residual list (exposure-bias ablation).
+            # Match each Stage 1 repeat's (k_up, k_down, eff_up, eff_down) length distribution
+            # so BatchNorm1d running_var[2:4] matches cellgemma_generated and cleanly isolates
+            # gene-identity / ranking exposure bias without length-distribution shift.
             thr = float(config.gt_min_abs_lfc)
-            up_idx = np.where(target_res > thr)[0]
-            dn_idx = np.where(target_res < -thr)[0]
-            if up_idx.size > 0:
-                up_order = up_idx[np.argsort(-target_res[up_idx], kind="mergesort")[: config.gt_top_k_up]]
-            else:
-                up_order = np.array([], dtype=np.int64)
-            if dn_idx.size > 0:
-                dn_order = dn_idx[np.argsort(target_res[dn_idx], kind="mergesort")[: config.gt_top_k_down]]
-            else:
-                dn_order = np.array([], dtype=np.int64)
-            up_genes = [genes[int(g)] for g in up_order]
-            dn_genes = [genes[int(g)] for g in dn_order]
-            feats, base_vals, idxs = build_decoder_features(
-                up_genes=up_genes,
-                down_genes=dn_genes,
-                gene_to_idx=gene_to_idx,
-                baseline_expr=baseline,
-                prior_mode=builder_pm,
+            pos_strong = np.where(target_res > thr)[0]
+            pos_weak = np.where((target_res > 0.0) & (target_res <= thr))[0]
+            up_pool = np.concatenate(
+                [
+                    pos_strong[np.argsort(-target_res[pos_strong], kind="mergesort")]
+                    if pos_strong.size > 0
+                    else np.array([], dtype=np.int64),
+                    pos_weak[np.argsort(-target_res[pos_weak], kind="mergesort")]
+                    if pos_weak.size > 0
+                    else np.array([], dtype=np.int64),
+                ]
             )
-            if idxs:
-                idx_arr = np.asarray(idxs, dtype=np.int64)
-                feat_chunks.append(feats)
-                base_chunks.append(base_vals)
-                targ_chunks.append(target_res[idx_arr])
+            neg_strong = np.where(target_res < -thr)[0]
+            neg_weak = np.where((target_res < 0.0) & (target_res >= -thr))[0]
+            dn_pool = np.concatenate(
+                [
+                    neg_strong[np.argsort(target_res[neg_strong], kind="mergesort")]
+                    if neg_strong.size > 0
+                    else np.array([], dtype=np.int64),
+                    neg_weak[np.argsort(target_res[neg_weak], kind="mergesort")]
+                    if neg_weak.size > 0
+                    else np.array([], dtype=np.int64),
+                ]
+            )
+
+            n_reps = len(item.parsed_repeats)
+            if n_reps > 0:
+                lim = n_reps if max_repeats is None else min(n_reps, int(max_repeats))
+                repeat_specs: list[tuple[int, int, int | None, int | None]] = [
+                    (
+                        len(item.parsed_repeats[r].up_genes),
+                        len(item.parsed_repeats[r].down_genes),
+                        item.parsed_repeats[r].eff_up,
+                        item.parsed_repeats[r].eff_down,
+                    )
+                    for r in range(lim)
+                ]
+            else:
+                repeat_specs = [
+                    (
+                        min(int(config.gt_top_k_up), int(pos_strong.size)),
+                        min(int(config.gt_top_k_down), int(neg_strong.size)),
+                        None,
+                        None,
+                    )
+                ]
+
+            for k_up, k_down, eff_up, eff_down in repeat_specs:
+                up_order = up_pool[:k_up] if k_up > 0 else np.array([], dtype=np.int64)
+                dn_order = dn_pool[:k_down] if k_down > 0 else np.array([], dtype=np.int64)
+                up_genes = [genes[int(g)] for g in up_order]
+                dn_genes = [genes[int(g)] for g in dn_order]
+                feats, base_vals, idxs = build_decoder_features(
+                    up_genes=up_genes,
+                    down_genes=dn_genes,
+                    gene_to_idx=gene_to_idx,
+                    baseline_expr=baseline,
+                    eff_up=eff_up,
+                    eff_down=eff_down,
+                    prior_mode=builder_pm,
+                )
+                if idxs:
+                    idx_arr = np.asarray(idxs, dtype=np.int64)
+                    feat_chunks.append(feats)
+                    base_chunks.append(base_vals)
+                    targ_chunks.append(target_res[idx_arr])
 
     if not feat_chunks:
         return (

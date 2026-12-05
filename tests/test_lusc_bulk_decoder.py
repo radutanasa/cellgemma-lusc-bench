@@ -599,3 +599,173 @@ def test_run_week4_lusc_decoder_cli_smoke_offline(tmp_path, monkeypatch):
     assert summary["quarantined_hcc15_audit"]["quarantined_audit_arm"] is True
     assert summary["quarantined_hcc15_audit"]["n_signatures"] == 1
     assert summary["best_naive_pretrained"] == "cellgemma_tahoe__raw_log2cpm"
+
+    # Exercise --only-refresh-ground-truth-ranked: must preserve LOSO/LOCO/other ablations/artifact
+    # and recompute ONLY ablation_lusc_bulk_loso__ground_truth_ranked + Gate 4 tables.
+    art_mtime_before = (out_dir / "lusc_bulk_decoder" / "model.safetensors").stat().st_mtime_ns
+    loso_mtime_before = (out_dir / "lusc_bulk_loso_oof_predictions.npz").stat().st_mtime_ns
+    # Poison the existing ground_truth_ranked rows so we prove they get replaced cleanly
+    ab_df_before = pd.read_csv(out_dir / "week4_ablations_per_contrast.csv")
+    other_methods_before = sorted(
+        m
+        for m in ab_df_before["method"].astype(str).unique()
+        if m != "ablation_lusc_bulk_loso__ground_truth_ranked"
+    )
+    ab_df_before.loc[
+        ab_df_before["method"] == "ablation_lusc_bulk_loso__ground_truth_ranked", "deg_mae"
+    ] = 999.0
+    ab_df_before.to_csv(out_dir / "week4_ablations_per_contrast.csv", index=False)
+
+    cv_calls: list[str] = []
+    orig_nested_cv = mod.run_nested_lusc_bulk_decoder_cv
+
+    def _tracking_nested_cv(*a, **kw):
+        cv_calls.append(str(kw.get("method_name", "")))
+        return orig_nested_cv(*a, **kw)
+
+    monkeypatch.setattr(mod, "run_nested_lusc_bulk_decoder_cv", _tracking_nested_cv)
+
+    ref_args = mod.build_arg_parser().parse_args(
+        [
+            "--drive-root",
+            str(drive_root),
+            "--tier2-dir",
+            str(tier2_dir),
+            "--hf-cache-dir",
+            str(tmp_path / "hf_cache"),
+            "--alpha-grid",
+            "1,10,50",
+            "--max-epochs",
+            "3",
+            "--batch-size",
+            "64",
+            "--inner-max-folds",
+            "2",
+            "--inner-max-repeats",
+            "2",
+            "--n-boot",
+            "100",
+            "--no-run-gsea",
+            "--only-refresh-ground-truth-ranked",
+        ]
+    )
+    ref_summary = mod.run_week4_lusc_decoder(ref_args)
+    assert ref_summary["only_refreshed_ground_truth_ranked"] is True
+    assert cv_calls == ["ablation_lusc_bulk_loso__ground_truth_ranked"]
+    # Exported artifact and LOSO OOF NPZ untouched
+    assert (out_dir / "lusc_bulk_decoder" / "model.safetensors").stat().st_mtime_ns == art_mtime_before
+    assert (out_dir / "lusc_bulk_loso_oof_predictions.npz").stat().st_mtime_ns == loso_mtime_before
+    # Poisoned gt_ranked rows replaced while all other ablations remain intact
+    ab_df_after = pd.read_csv(out_dir / "week4_ablations_per_contrast.csv")
+    other_methods_after = sorted(
+        m
+        for m in ab_df_after["method"].astype(str).unique()
+        if m != "ablation_lusc_bulk_loso__ground_truth_ranked"
+    )
+    assert other_methods_after == other_methods_before
+    gt_after = ab_df_after[ab_df_after["method"] == "ablation_lusc_bulk_loso__ground_truth_ranked"]
+    assert len(gt_after) == len(bundle.contrasts)
+    assert float(gt_after["deg_mae"].max()) < 50.0
+
+
+def test_ground_truth_ranked_matches_stage1_lengths_and_avoids_bn_collapse():
+    """On saturated bulk data (>500 up/dn DEGs per contrast), ground_truth_ranked must keep healthy bn0 var."""
+    rng = np.random.default_rng(19)
+    n_genes = 1400  # >500 up and >500 down genes above 0.25 per contrast!
+    genes = [f"G{i:04d}" for i in range(n_genes)]
+    specs = [
+        ("C1", "GSE1", "NCI-H520"),
+        ("C2", "GSE2", "NCI-H1703"),
+        ("C3", "GSE3", "SK-MES-1"),
+        ("C4", "GSE4", "Calu-1"),
+        ("C5", "GSE5", "NCI-H2170"),
+        ("C6", "GSE6", "LK-2"),
+    ]
+    contrasts: list[Tier2ContrastRecord] = []
+    records: dict[str, dict] = {}
+    for idx, (cid, acc, cl) in enumerate(specs):
+        ctrl = rng.uniform(4.0, 9.0, size=n_genes).astype(np.float32)
+        delta = np.concatenate(
+            [
+                rng.uniform(0.5, 3.0, size=700),
+                -rng.uniform(0.5, 3.0, size=700),
+            ]
+        ).astype(np.float32)
+        rng.shuffle(delta)
+        padj = np.where(np.abs(delta) > 2.0, 0.001, 0.5).astype(np.float32)
+        contrasts.append(
+            Tier2ContrastRecord(
+                contrast_id=cid,
+                accession=acc,
+                stratum="core_in_vitro",
+                assay_type="bulk_rna_seq",
+                cell_line=cl,
+                perturbation=f"DRUG_{idx}",
+                perturbation_type="drug",
+                dose="1 uM",
+                timepoint="24 h",
+                n_ctrl=3,
+                n_pert=3,
+                ready_for_deseq2=True,
+                de_method="pydeseq2",
+                sign_flipped=False,
+                in_original_plan=True,
+                bonus_unseen_lusc=False,
+                ctrl_log1p_cp10k=ctrl * 0.6,
+                ctrl_log2_cpm=ctrl,
+                pert_log2_cpm=(ctrl + delta).astype(np.float32),
+                delta_lfc=delta,
+                padj=padj,
+                mapped_genes=n_genes,
+                gene_coverage_frac=1.0,
+                split_half_r=0.9,
+                n_degs_fdr05=200,
+                n_degs_fdr05_lfc05=200,
+                pca_separable=True,
+                gate2_pass=True,
+                gate2_reason="pass",
+            )
+        )
+        # Stage 1 repeat lengths intentionally vary widely (40..320) away from gt_top_k=500
+        top_up = np.argsort(-delta)[:400]
+        top_dn = np.argsort(delta)[:400]
+        gens = []
+        for rep in range(3):
+            ku = 40 + 45 * idx + 15 * rep
+            kd = 50 + 40 * idx + 10 * rep
+            toks = [f"+{genes[g]}" for g in top_up[:ku]] + [f"-{genes[g]}" for g in top_dn[:kd]]
+            gens.append(" ".join(toks))
+        pid = f"tier2_{cid}__mean_global__raw_log2cpm"
+        records[pid] = {
+            "prompt_id": pid,
+            "generations": gens,
+            "generated_tokens": [len(g.split()) for g in gens],
+            "is_truncated": [False] * 3,
+            "metadata": {"contrast_id": cid, "prior_mode": "mean_global"},
+        }
+
+    bundle = Tier2LUSCBundle(genes=genes, contrasts=contrasts)
+    gt_cfg = LUSCBulkDecoderConfig(
+        alpha_grid=(1.0, 10.0),
+        max_epochs=4,
+        batch_size=512,
+        inner_max_folds=2,
+        inner_max_repeats=2,
+        target_source="ground_truth_ranked",
+        gt_top_k_up=500,
+        gt_top_k_down=500,
+        seed=42,
+    )
+    artifact = fit_full_tier2_lusc_bulk_decoder(bundle, records, config=gt_cfg, selected_alpha=1.0)
+    running_var = artifact.decoder.bn0.running_var.detach().cpu().numpy()
+    # Both n_up_eff (idx 2) and n_dn_eff (idx 3) must have healthy non-degenerate variance
+    assert running_var[2] > 100.0, f"Degenerate bn0.running_var[2]: {running_var[2]}"
+    assert running_var[3] > 100.0, f"Degenerate bn0.running_var[3]: {running_var[3]}"
+
+    cv_res = run_nested_lusc_bulk_decoder_cv(bundle, records, cv_scheme="loso", config=gt_cfg)
+    assert bool(np.all(cv_res.covered_mask))
+    eval_rows = evaluate_nested_cv_result(cv_res)
+    mean_mae = float(np.mean([r["deg_mae"] for r in eval_rows]))
+    mean_r2 = float(np.mean([r["top50_deg_r2"] for r in eval_rows]))
+    assert mean_mae < 4.0, f"Unbounded deg_mae in ground_truth_ranked: {mean_mae}"
+    assert mean_r2 > -10.0, f"Unbounded top50_deg_r2 in ground_truth_ranked: {mean_r2}"

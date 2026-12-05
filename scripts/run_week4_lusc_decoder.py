@@ -63,6 +63,7 @@ from cellgemma_lusc.decoder.lusc_bulk_decoder import (  # noqa: E402
     evaluate_lusc_decoder_on_hcc15_audit,
     evaluate_nested_cv_result,
     fit_full_tier2_lusc_bulk_decoder,
+    load_nested_cv_oof_npz,
     run_alpha_grid_diagnostic_cv,
     run_nested_lusc_bulk_decoder_cv,
     run_posthoc_calibration_ablation_cv,
@@ -245,6 +246,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=_env_bool("WEEK4_RUN_GSEA", False),
         help="Run Hallmark & Reactome preranked GSEA (requires gseapy).",
     )
+    parser.add_argument(
+        "--only-refresh-ground-truth-ranked",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WEEK4_ONLY_REFRESH_GT_RANKED", False),
+        help=(
+            "Opt-in fast refresh: preserve existing LOSO/LOCO OOF predictions, alpha sweep, "
+            "other ablations, and exported full-Tier-2 artifact on Drive; recompute ONLY "
+            "ablation_lusc_bulk_loso__ground_truth_ranked and regenerate Gate 4 tables."
+        ),
+    )
     parser.add_argument("--n-boot", type=int, default=_env_int("WEEK4_N_BOOT", DEFAULT_BOOTSTRAP_N))
     parser.add_argument("--seed", type=int, default=_env_int("SEED", 42))
     parser.add_argument("--device", default=os.environ.get("WEEK4_DEVICE", "cpu"))
@@ -344,6 +355,149 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
 
     hallmark_gs = DEFAULT_HALLMARK_LIBRARY if args.run_gsea else None
     reactome_gs = DEFAULT_REACTOME_LIBRARY if args.run_gsea else None
+
+    # Optional fast-refresh path: preserve saved LOSO/LOCO/alpha-sweep/other-ablations/artifact
+    # and recompute ONLY `ablation_lusc_bulk_loso__ground_truth_ranked` + Gate 4 tables.
+    loso_oof_path = out_dir / "lusc_bulk_loso_oof_predictions.npz"
+    loco_oof_path = out_dir / "lusc_bulk_loco_oof_predictions.npz"
+    ab_csv_path = out_dir / "week4_ablations_per_contrast.csv"
+    alpha_csv_path = out_dir / "week4_alpha_sweep_summary.csv"
+    if args.only_refresh_ground_truth_ranked:
+        if loso_oof_path.is_file() and loco_oof_path.is_file() and ab_csv_path.is_file():
+            existing_ab_df = pd.read_csv(ab_csv_path)
+            other_ab_df = existing_ab_df[
+                existing_ab_df["method"].astype(str)
+                != "ablation_lusc_bulk_loso__ground_truth_ranked"
+            ]
+            if not other_ab_df.empty:
+                print(
+                    "[week4] --only-refresh-ground-truth-ranked active: reusing saved LOSO/LOCO "
+                    f"OOF NPZs and {len(other_ab_df)} existing non-gt_ranked ablation rows; "
+                    "recomputing ablation_lusc_bulk_loso__ground_truth_ranked only.",
+                    flush=True,
+                )
+                cal_rows_ref: list[dict[str, Any]] = []
+                for sch, npz_p in (("loso", loso_oof_path), ("loco", loco_oof_path)):
+                    oof = load_nested_cv_oof_npz(npz_p)
+                    cov = np.where(oof["covered_mask"])[0]
+                    rows_s = evaluate_method_contrasts(
+                        method_name=f"cellgemma_lusc_bulk_{sch}",
+                        contrast_ids=[oof["contrast_ids"][int(i)] for i in cov],
+                        pred_deltas=oof["pred_deltas"][cov],
+                        true_deltas=oof["true_deltas"][cov],
+                        strata=[oof["strata"][int(i)] for i in cov],
+                        padj=oof["padj"][cov],
+                        split_half_r=oof["split_half_r"][cov],
+                        accessions=[oof["accessions"][int(i)] for i in cov],
+                        cell_lines=[oof["cell_lines"][int(i)] for i in cov],
+                        perturbations=[oof["perturbations"][int(i)] for i in cov],
+                        is_unseen_cell_line=[oof["is_unseen_cell_line"][int(i)] for i in cov],
+                        genes=oof["genes"],
+                        hallmark_gene_sets=hallmark_gs,
+                        reactome_gene_sets=reactome_gs,
+                    )
+                    for row, idx in zip(rows_s, cov):
+                        row["cv_scheme"] = sch
+                        row["selected_alpha"] = float(oof["selected_alphas_per_contrast"][int(idx)])
+                    cal_rows_ref.extend(rows_s)
+
+                gt_cfg_ref = LUSCBulkDecoderConfig(
+                    **{
+                        **primary_cfg.to_dict(),
+                        "alpha_grid": alpha_grid,
+                        "target_source": "ground_truth_ranked",
+                    }
+                )
+                gt_res_ref = run_nested_lusc_bulk_decoder_cv(
+                    bundle,
+                    ckpt_path,
+                    cv_scheme="loso",
+                    config=gt_cfg_ref,
+                    method_name="ablation_lusc_bulk_loso__ground_truth_ranked",
+                    pert_mean_deltas=pert_priors,
+                )
+                gt_rows_ref = evaluate_nested_cv_result(
+                    gt_res_ref, hallmark_gene_sets=hallmark_gs, reactome_gene_sets=reactome_gs
+                )
+                ab_rows_ref = other_ab_df.to_dict(orient="records") + gt_rows_ref
+                atomic_write_csv(ab_csv_path, ab_rows_ref)
+
+                sweep_csv_ref = (
+                    Path(args.pretrained_sweep_csv)
+                    if str(args.pretrained_sweep_csv).strip()
+                    else paths.metrics_dir / "tier2_pretrained_decoder_sweep.csv"
+                )
+                baselines_csv_ref = (
+                    Path(args.baselines_csv)
+                    if str(args.baselines_csv).strip()
+                    else paths.metrics_dir / "tier2_baselines_per_contrast.csv"
+                )
+                pre_rows_ref = _load_optional_csv_rows(sweep_csv_ref)
+                base_rows_ref = _load_optional_csv_rows(baselines_csv_ref)
+                alpha_rows_ref = _load_optional_csv_rows(alpha_csv_path)
+
+                gate4_ref = evaluate_gate4_lusc_bulk_decoder(
+                    calibrated_rows=cal_rows_ref,
+                    calibrated_methods=("cellgemma_lusc_bulk_loso", "cellgemma_lusc_bulk_loco"),
+                    pretrained_rows=pre_rows_ref,
+                    baseline_rows=base_rows_ref,
+                    ablation_rows=ab_rows_ref,
+                    alpha_sweep_rows=alpha_rows_ref,
+                    n_boot=int(args.n_boot),
+                    seed=int(args.seed),
+                    leakage_audit_passed=bool(gt_res_ref.leakage_audit_passed),
+                )
+                per_contrast_csv_ref = atomic_write_csv(
+                    out_dir / "week4_per_contrast_metrics.csv", gate4_ref["per_contrast_rows"]
+                )
+                stratum_csv_ref = atomic_write_csv(
+                    out_dir / "week4_benchmark_by_stratum.csv", gate4_ref["stratum_summary"]
+                )
+                paired_csv_ref = atomic_write_csv(
+                    out_dir / "week4_paired_stats.csv", gate4_ref["paired_comparisons"]
+                )
+                gate4_json_ref = atomic_write_json(
+                    out_dir / "week4_gate4_verdict.json", gate4_ref["gate4_verdict"]
+                )
+
+                summary_path_ref = out_dir / "week4_lusc_decoder_summary.json"
+                prior_summary = (
+                    json.loads(summary_path_ref.read_text(encoding="utf-8"))
+                    if summary_path_ref.is_file()
+                    else {}
+                )
+                prior_summary.update(
+                    {
+                        "only_refreshed_ground_truth_ranked": True,
+                        "gate4_verdict": gate4_ref["gate4_verdict"]["verdict"],
+                        "gate4_passed": gate4_ref["gate4_verdict"]["passed"],
+                        "best_naive_pretrained": gate4_ref["gate4_verdict"]["best_naive_pretrained"][
+                            "best_method"
+                        ],
+                        "outputs": {
+                            "per_contrast_csv": str(per_contrast_csv_ref),
+                            "benchmark_by_stratum_csv": str(stratum_csv_ref),
+                            "paired_stats_csv": str(paired_csv_ref),
+                            "gate4_verdict_json": str(gate4_json_ref),
+                        },
+                    }
+                )
+                atomic_write_json(summary_path_ref, prior_summary)
+                print(
+                    f"[week4] Fast ground_truth_ranked refresh done | "
+                    f"Gate 4 verdict={prior_summary['gate4_verdict']} | summary -> {summary_path_ref}",
+                    flush=True,
+                )
+                auto_unassign = bool(args.auto_unassign) or should_auto_unassign(default=False)
+                if auto_unassign:
+                    print("[runtime] Auto-unassign enabled; releasing Colab CPU runtime...", flush=True)
+                    unassign_colab_runtime(enabled=True, delay_seconds=5.0)
+                return prior_summary
+        print(
+            "[week4] --only-refresh-ground-truth-ranked requested, but prior Week 4 Drive "
+            "outputs are incomplete; running full Week 4 pipeline.",
+            flush=True,
+        )
 
     # 1. Primary strictly leakage-free nested LOSO & LOCO CV
     print(

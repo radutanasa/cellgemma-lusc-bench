@@ -404,6 +404,18 @@ def test_week4_notebook_valid_nbformat_and_cpu_guardrails():
     assert "load_lusc_bulk_decoder_artifact" in full_source
     assert "evaluate_lusc_decoder_on_hcc15_audit" in full_source
     assert "week4_gate4_verdict.json" in full_source
+    assert "WEEK4_ONLY_REFRESH_GT_RANKED" in full_source
+
+    # Verify atomic global assignments (Cells 6 & 8) and Drive-files-first loading (Cell 10)
+    code_cells = dict(_load_code_cells(WEEK4_NB_PATH))
+    cell6 = code_cells[6]
+    assert cell6.index('atomic_write_csv(WEEK4_DIR / "week4_alpha_sweep_summary.csv", _alpha_sweep_rows)') < cell6.index("alpha_sweep_rows_w4 = _alpha_sweep_rows")
+    cell8 = code_cells[8]
+    assert cell8.index("atomic_write_csv(ab_csv_path, _ablation_rows)") < cell8.index("ablation_per_contrast_rows = _ablation_rows")
+    cell10 = code_cells[10]
+    assert cell10.index("if npz_p.is_file():") < cell10.index('globals().get("calibrated_per_contrast_rows")')
+    assert cell10.index("if ab_csv_g4.is_file()") < cell10.index('globals().get("ablation_per_contrast_rows")')
+    assert cell10.index("if alpha_csv_g4.is_file()") < cell10.index('globals().get("alpha_sweep_rows_w4")')
 
 
 def test_week4_notebook_split_stage_execution_has_no_undefined_names():
