@@ -107,6 +107,18 @@ from cellgemma_lusc.data.tahoe_sw900 import (
     summarize_split_half_distribution,
     write_tier1_manifest_csv,
 )
+from cellgemma_lusc.data.tier3_clinical import (
+    Tier3CohortBundle,
+    Tier3ContrastRecord,
+    Tier3Gate5QCReport,
+    load_gse176021_cohort,
+    load_gse207422_cohort,
+    load_gse243013_gse154826_cohort,
+    load_tier3_bundle,
+    prepare_tier3_clinical_cohorts,
+    save_tier3_bundle,
+    verify_tier3_gate5_qc,
+)
 
 __all__ = [
     # Tier 1 Tahoe SW 900
@@ -206,4 +218,15 @@ __all__ = [
     "map_l1000_genes_to_canonical",
     "save_l1000_hcc15_audit_bundle",
     "slice_gctx_columns_http_range",
+    # Tier 3 Clinical Cohorts & Gate 5 QC
+    "Tier3CohortBundle",
+    "Tier3ContrastRecord",
+    "Tier3Gate5QCReport",
+    "load_gse176021_cohort",
+    "load_gse207422_cohort",
+    "load_gse243013_gse154826_cohort",
+    "load_tier3_bundle",
+    "prepare_tier3_clinical_cohorts",
+    "save_tier3_bundle",
+    "verify_tier3_gate5_qc",
 ]

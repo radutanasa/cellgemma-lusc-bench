@@ -50,10 +50,10 @@ def test_datasets_yaml_complete():
     assert {"GSE162676", "GSE92742"} <= audit_accs
 
     tier3_accs = {c["accession"] for c in cfg["tier3"]["cohorts"]}
-    assert {"GSE207422", "GSE243013", "GSE148071", "GSE176021"} == tier3_accs
+    assert {"GSE207422", "GSE243013", "GSE154826", "GSE176021"} == tier3_accs
 
     excluded = {e["identifier"] for e in cfg["exclusions"]}
-    assert {"NCI-H226", "GSE240468", "GSE239585"} == excluded
+    assert {"NCI-H226", "GSE240468", "GSE239585", "GSE148071"} == excluded
 
 
 def test_tier2_datasets_yaml_audited_fixes():
@@ -127,6 +127,78 @@ def test_tier2_datasets_yaml_audited_fixes():
     assert "macchiato.clue.io/builds/LINCS2020/level5/level5_beta_trt_cp_n720216x12328.gctx" in (
         gse927["clue_s3_lincs2020"]["level5_trt_cp_gctx"]
     )
+
+
+def test_tier3_datasets_yaml_audited_fixes():
+    raw_text = (CONFIGS_DIR / "datasets.yaml").read_text(encoding="utf-8")
+    assert "www.ncbi.nlm.nih.gov/geo/download/" not in raw_text
+
+    cfg = yaml.safe_load(raw_text)
+    cohorts = {c["accession"]: c for c in cfg["tier3"]["cohorts"]}
+
+    assert set(cohorts.keys()) == {"GSE207422", "GSE243013", "GSE154826", "GSE176021"}
+    assert "GSE148071" not in cohorts
+
+    # GSE207422: Hu et al., Genome Medicine 2023 (PMID 36869384), BD Rhapsody whole TME
+    gse207 = cohorts["GSE207422"]
+    assert gse207["citation"] == "Hu et al., Genome Medicine 2023"
+    assert gse207["pmid"] == "36869384"
+    assert gse207["platform"] == "BD Rhapsody"
+    assert gse207["n_lusc_scrna_samples"] == 7
+    assert gse207["n_lusc_scrna_cells"] == 46922
+    assert gse207["overlap_status"] == "confirmed_unseen"
+
+    # GSE243013: 151/180 clean anti-PD-1 + chemo LUSC, 7 chemo-only, 18 targeted excluded, GSE154826 baseline
+    gse243 = cohorts["GSE243013"]
+    assert gse243["citation"] == "Liu et al., Cell 2025"
+    assert gse243["pmid"] == "40147443"
+    assert gse243["n_lusc_patients_total"] == 180
+    assert gse243["n_lusc_cd45_cells_total"] == 918064
+    assert gse243["n_lusc_patients"] == 151
+    assert gse243["n_lusc_cd45_cells"] == 742762
+    assert gse243["clean_primary_response_breakdown"] == {
+        "pcr": 66,
+        "mpr": 24,
+        "non_mpr": 60,
+        "unknown": 1,
+    }
+    assert gse243["sensitivity_strata"]["chemo_only_comparator"]["n_patients"] == 7
+    assert gse243["sensitivity_strata"]["anti_pd1_targeted_no_chemo"]["n_patients"] == 18
+    assert gse243["paired_untreated_baselines"] == ["GSE154826", "GSE207422_P01"]
+    assert gse243["matrix_orientation"] == "cells_by_genes_transposed"
+    assert gse243["metadata_unknown_typo"] == "unknowm"
+
+    # GSE154826: Leader/Grout/Merad Cancer Cell 2021 (PMID 34767762), 5 naive LUSC, 35,679 core immune cells
+    gse154 = cohorts["GSE154826"]
+    assert gse154["role"] == "tier3b_untreated_lusc_immune_baseline"
+    assert gse154["pmid"] == "34767762"
+    assert gse154["treatment_naive"] is True
+    assert gse154["n_lusc_patients"] == 5
+    assert gse154["lusc_patient_ids"] == ["377", "522", "584", "706", "714"]
+    assert gse154["n_core_immune_cells"] == 35679
+    assert sum(gse154["core_immune_breakdown"].values()) == 35679
+    assert len(gse154["amp_batch_ids_all_3prime_v2"]) == 12
+    assert len(gse154["amp_batch_ids_balanced_6"]) == 6
+
+    # GSE176021: 4 paired LUSC, 138,759 CD3+ T cells, 2 Adenosquamous & 10 LUAD excluded, T-cell-stratified Delta_leak
+    gse176 = cohorts["GSE176021"]
+    assert gse176["pmid"] == "34290408"
+    assert gse176["overlap_status"] == "confirmed_in_training_set"
+    assert gse176["tisch_training_id"] == "NSCLC_GSE176021_aPD1"
+    assert gse176["n_lusc_patients"] == 4
+    assert gse176["n_paired_lusc_patients"] == 4
+    assert gse176["n_lusc_cd3_cells"] == 138759
+    assert gse176["n_adenosquamous_excluded"] == 2
+    assert gse176["n_luad_excluded"] == 10
+    assert gse176["t_cell_only"] is True
+    assert gse176["delta_leak_compartment"] == "t_nk"
+
+    # Explicit exclusion record for GSE148071 (replaced by GSE154826 due to TISCH2 leakage)
+    exclusions_by_id = {e["identifier"]: e for e in cfg["exclusions"]}
+    gse148_excl = exclusions_by_id["GSE148071"]
+    assert gse148_excl["tisch_training_id"] == "NSCLC_GSE148071"
+    assert gse148_excl["replaced_by"] == "GSE154826"
+    assert "TISCH2" in gse148_excl["reason"]
 
 
 def test_inference_yaml_sampling_contract():

@@ -268,6 +268,7 @@ def reconstruct_expression(
     baseline_expr: np.ndarray,
     decoder: ExpressionDecoder,
     prior_mode: str = "mean_global",
+    task_one_hot: Sequence[float] | None = None,
     is_truncated: bool = False,
     apply_truncation_clamp: bool = False,
     clamp_floor: int = 550,
@@ -301,6 +302,7 @@ def reconstruct_expression(
         eff_up=parsed.eff_up,
         eff_down=parsed.eff_down,
         prior_mode=prior_mode,
+        task_one_hot=task_one_hot,
     )
 
     if idxs:

@@ -1,5 +1,5 @@
 # Verified LUSC Perturbation Benchmark Catalog (Tiers 1-3 + Audit Arms + Explicit Exclusions)
-# Grounded in docs/execution-plan.md (verified Dec 2, 2026)
+# Grounded in docs/execution-plan.md (Tier 3 audited & locked Dec 4, 2026)
 
 schema_version: "1.0"
 gene_space:
@@ -1023,15 +1023,30 @@ tier2:
           bonus_unseen_lusc: false
 
 tier3:
-  description: "Clinical LUSC neoadjuvant immunotherapy scRNA-seq cohorts + empirical leakage-inflation control"
+  description: "Audited clinical LUSC neoadjuvant immunotherapy scRNA-seq cohorts + 10x treatment-naive LUSC immune baseline (GSE154826) + T-cell-stratified empirical leakage-inflation control (GSE176021)"
+  download_user_agent: "cellgemma-lusc-bench/0.1 (non-browser; NCBI-FTP)"
+  tisch_decoder_vocab_genes: 18542
   cohorts:
     - accession: "GSE207422"
       role: "tier3a_unseen_clinical_whole_tme"
-      citation: "Hu et al., Cell Research 2023"
+      citation: "Hu et al., Genome Medicine 2023"
+      pmid: "36869384"
+      release_date: "2023-03-21"
+      post_jan2025_cutoff: false
+      platform: "BD Rhapsody"
+      cell_scope: "whole_tme"
       overlap_status: "confirmed_unseen"
       n_lusc_scrna_samples: 7
+      n_lusc_scrna_cells: 46922
       pre_treatment_samples: ["P01"]
       post_treatment_samples: ["P03", "P07", "P09", "P10", "P13", "P14"]
+      post_treatment_response_breakdown:
+        mpr: 2
+        nmpr: 4
+      cross_assay_paired_patients: ["P07"]
+      has_author_cell_annotations: false
+      xlsx_footer_legend_rows: 4
+      tisch_gene_overlap: 15199
       regimen_prompt: "Neoadjuvant anti-PD-1 (toripalimab/sintilimab) + carboplatin + gemcitabine"
       compartments: ["malignant", "t_nk", "myeloid", "b_cell"]
       pseudobulk_k: 20
@@ -1039,37 +1054,140 @@ tier3:
       pretrained_decoder: "tisch"
       has_bulk_pre_tx: true
       n_lusc_bulk_samples: 12
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE207nnn/GSE207422/suppl/GSE207422_NSCLC_scRNAseq_UMI_matrix.txt.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE207nnn/GSE207422/suppl/GSE207422_NSCLC_scRNAseq_metadata.xlsx"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE207nnn/GSE207422/suppl/GSE207422_NSCLC_bulk_RNAseq_log2TPM.txt.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE207nnn/GSE207422/suppl/GSE207422_NSCLC_bulk_RNAseq_metadata.xlsx"
+      notes: "Whole-TME BD Rhapsody scRNA-seq (7 LUSC: 1 pre P01 [238 CD3D+, 66 MS4A1+] vs 6 post; 0 paired scRNA, 1 cross-assay pair P07) + 12 pre-Tx LUSC bulk biopsies. Strip 4 trailing legend rows from both XLSX files; bulk XLSX misspells Camrelizumab as 'Cremlizumab'. Stream dense TSV.gz into CSR (~2.5 GB RAM)."
 
     - accession: "GSE243013"
       role: "tier3b_unseen_clinical_immune_tme"
-      citation: "Cell 2025"
+      citation: "Liu et al., Cell 2025"
+      pmid: "40147443"
+      release_date: "2025-01-28"
+      post_jan2025_cutoff: true
+      platform: "10x Chromium"
+      cell_scope: "cd45_immune_only"
       overlap_status: "confirmed_unseen"
-      n_lusc_patients: 180
-      n_lusc_cd45_cells: 918064
+      n_lusc_patients_total: 180
+      n_lusc_cd45_cells_total: 918064
+      n_lusc_patients: 151
+      n_lusc_cd45_cells: 742762
+      clean_primary_regimen: "anti-PD-1 + chemotherapy"
+      clean_primary_response_breakdown:
+        pcr: 66
+        mpr: 24
+        non_mpr: 60
+        unknown: 1
+      sensitivity_strata:
+        chemo_only_comparator:
+          n_patients: 7
+          n_cells: 33455
+          disposition: "optional_comparator"
+        anti_pd1_targeted_no_chemo:
+          n_patients: 18
+          n_cells: 116196
+          disposition: "excluded_from_primary"
+        anti_pd1_chemo_targeted:
+          n_patients: 2
+          n_cells: 14321
+          disposition: "excluded_from_primary"
+        blinded_nivolumab_placebo:
+          n_patients: 1
+          n_cells: 5594
+          disposition: "excluded"
+        anti_pd1_monotherapy:
+          n_patients: 1
+          n_cells: 5736
+          disposition: "excluded_from_primary"
       immune_only: true
+      has_author_cell_annotations: true
+      compartments: ["t_nk", "b_cell", "myeloid"]
+      matrix_orientation: "cells_by_genes_transposed"
+      metadata_unknown_typo: "unknowm"
+      tisch_gene_overlap: 18113
       regimen_prompt: "Neoadjuvant anti-PD-1 + platinum doublet chemotherapy"
-      paired_untreated_baselines: ["GSE148071", "GSE207422_P01"]
-      colab_preprocessing_note: "Filter 7.12 GB MTX once on Colab High-RAM CPU into compact LUSC-only .h5ad on Google Drive."
+      paired_untreated_baselines: ["GSE154826", "GSE207422_P01"]
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE243nnn/GSE243013/suppl/GSE243013_NSCLC_immune_scRNA_counts.mtx.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE243nnn/GSE243013/suppl/GSE243013_NSCLC_immune_scRNA_metadata.csv.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE243nnn/GSE243013/suppl/GSE243013_barcodes.csv.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE243nnn/GSE243013/suppl/GSE243013_genes.csv.gz"
+      colab_preprocessing_note: "Skip GSE243013_RAW.tar (TCR-only). Stream 7.12 GB TRANSPOSED (1,254,749 cells x 31,831 genes, 2.01B nnz) counts.mtx.gz line-by-line on Colab High-RAM CPU (never scipy.io.mmread which OOMs at 65-90 GB), normalize 'unknowm'->'unknown', and save compact LUSC micro-pseudobulks/.h5ad to Google Drive."
       pseudobulk_k: 20
       library_scale: 10000.0
       pretrained_decoder: "tisch"
 
-    - accession: "GSE148071"
+    - accession: "GSE154826"
       role: "tier3b_untreated_lusc_immune_baseline"
-      overlap_status: "unperturbed_baseline_only"
-      n_lusc_tumors_approx: 20
+      citation: "Leader, Grout, Merad et al., Cancer Cell 2021"
+      pmid: "34767762"
+      pmc: "PMC8728963"
+      platform: "10x Chromium 3' V2"
+      cell_scope: "cd45_enriched_immune"
+      treatment_naive: true
+      overlap_status: "confirmed_not_in_tisch2_unperturbed_baseline"
+      n_lusc_patients: 5
+      lusc_patient_ids: ["377", "522", "584", "706", "714"]
+      n_annotated_lusc_cells: 40385
+      n_core_immune_cells: 35679
+      core_immune_breakdown:
+        t_nk: 17457
+        b_plasma: 9411
+        myeloid_mnp: 8811
+      n_mast_cells: 575
+      n_excluded_non_immune_doublets: 3625
+      amp_batch_ids_all_3prime_v2: [6, 31, 51, 52, 292, 342, 343, 344, 345, 346, 347, 348]
+      amp_batch_ids_balanced_6: [6, 31, 51, 52, 292, 342]
+      has_author_cell_annotations: true
+      tisch_gene_overlap: 17794
+      duplicate_hgnc_symbols: 34
+      compartments: ["t_nk", "b_cell", "myeloid"]
+      pseudobulk_k: 20
+      library_scale: 10000.0
+      pretrained_decoder: "tisch"
+      ftp_suppl_base_url: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE154nnn/GSE154826/suppl/"
       download_urls:
-        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE148nnn/GSE148071/suppl/GSE148071_RAW.tar"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE154nnn/GSE154826/suppl/GSE154826_sample_annots.csv.gz"
+      author_metadata_urls:
+        cell_metadata: "https://raw.githubusercontent.com/effiken/Leader_et_al/master/input_tables/cell_metadata.csv"
+        annots_list: "https://raw.githubusercontent.com/effiken/Leader_et_al/master/input_tables/annots_list.csv"
+        table_s1_sample_table: "https://raw.githubusercontent.com/effiken/Leader_et_al/master/input_tables/table_s1_sample_table.csv"
+      notes: "Replaces GSE148071 (confirmed IN TISCH2 as NSCLC_GSE148071) as primary 10x treatment-naive LUSC immune baseline paired with GSE243013. Filter unfiltered 737,280-droplet CellRanger matrices directly against cell_metadata.csv (100% barcode match), keep feature_type=='Gene Expression' (33,694 rows), sum 34 dup HGNC symbols, exclude epi_endo_fibro_doublet clusters, and sample equal k=20 micro-pseudobulks per patient across all 5 LUSC patients (to prevent patient-706 dominance). Disclose LuCA Extended CELLxGENE presence transparently."
 
     - accession: "GSE176021"
       role: "tier3c_leakage_inflation_control"
       citation: "Caushi et al., Nature 2021"
+      pmid: "34290408"
+      platform: "10x Chromium 5' V(D)J + 5' DGE"
+      cell_scope: "facs_sorted_cd3_t_cells_only"
       overlap_status: "confirmed_in_training_set"
       tisch_training_id: "NSCLC_GSE176021_aPD1"
       n_lusc_patients: 4
+      n_paired_lusc_patients: 4
+      lusc_patient_ids: ["MD01-005", "MD043-006", "MD043-008", "NY016-007"]
+      n_lusc_tumor_normal_gsms: 21
+      n_lusc_cd3_cells: 138759
+      n_lusc_cd3_tumor_cells: 96627
+      n_lusc_cd3_normal_cells: 42132
+      n_adenosquamous_excluded: 2
+      adenosquamous_patient_ids: ["MD01-004", "NY016-025"]
+      n_luad_excluded: 10
       n_nsclc_patients: 16
+      t_cell_only: true
+      delta_leak_compartment: "t_nk"
+      has_author_cell_annotations: true
+      tisch_gene_overlap: 18274
+      duplicate_hgnc_symbols: 24
+      pseudobulk_k: 20
+      library_scale: 10000.0
+      pretrained_decoder: "tisch"
       regimen_prompt: "Neoadjuvant nivolumab (anti-PD-1)"
-      notes: "Used EXCLUSIVELY to measure empirical Delta_leak inflation vs unseen GSE207422 and GSE243013."
+      download_urls:
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE176nnn/GSE176021/suppl/GSE176021_CD3_annotations.rds.gz"
+        - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE176nnn/GSE176021/suppl/GSE176021_CD8_annotations.rds.gz"
+      notes: "Used EXCLUSIVELY to measure T-cell-stratified empirical Delta_leak inflation (4 paired LUSC, 138,759 CD3+ T cells; 2 Adenosquamous and 10 LUAD excluded) vs unseen GSE207422 and GSE243013 T/NK compartments. Fetch 21 LUSC T+N GSMs via direct per-GSM FTP (791.8 MB; skip 4.05 GiB RAW.tar), skip macOS AppleDouble '._*' tar members and '.vdj.'/'vdt.'/'tdj.' archives, double-gunzip .rds.gz, and sum 24 duplicate HGNC symbols."
 
 exclusions:
   - identifier: "NCI-H226"
@@ -1082,3 +1200,7 @@ exclusions:
   - identifier: "GSE239585"
     target: "JQ1"
     reason: "Internal GEO metadata contradiction (Study Design states Calu-3 while GSM titles state Calu-1)."
+  - identifier: "GSE148071"
+    tisch_training_id: "NSCLC_GSE148071"
+    replaced_by: "GSE154826"
+    reason: "Rejected and replaced by GSE154826: live-confirmed IN TISCH2 training gallery (NSCLC_GSE148071), Singleron GEXSCOPE platform mismatch vs 10x GSE243013, 7/42 unidentified post-failure patients (TKI/IO/chemo), missing per-patient histology labels, and severe T/B-cell scarcity (2,638 T / 2,320 B across 21 marker-inferred LUSC)."

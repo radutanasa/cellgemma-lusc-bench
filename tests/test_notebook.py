@@ -2,8 +2,11 @@
 
 import ast
 import importlib
+import importlib.util
 import inspect
 import json
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +23,7 @@ TIER1_NB_PATH = NOTEBOOKS_DIR / "02_tier1_sw900_100drugs.ipynb"
 TIER2_NB_PATH = NOTEBOOKS_DIR / "03_tier2_geo_lusc_prep.ipynb"
 WEEK3_NB_PATH = NOTEBOOKS_DIR / "04_tier2_inference_and_baselines.ipynb"
 WEEK4_NB_PATH = NOTEBOOKS_DIR / "05_week4_lusc_bulk_decoder.ipynb"
+TIER3_NB_PATH = NOTEBOOKS_DIR / "06_tier3_clinical_lusc.ipynb"
 ALL_NOTEBOOKS = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
 
 
@@ -403,5 +407,135 @@ def test_week4_notebook_split_stage_execution_has_no_undefined_names():
     # Standalone full refit & quarantined HCC15 audit
     refit_only = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 12))
     _assert_no_ruff_name_errors(refit_only, label="05_week4 standalone full refit")
+
+
+def _load_script_parser(script_name: str):
+    path = REPO_ROOT / "scripts" / script_name
+    spec = importlib.util.spec_from_file_location(script_name.replace(".py", ""), path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.build_arg_parser()
+
+
+def _extract_cli_flags_from_code(cell_src: str) -> set[str]:
+    tree = ast.parse(_strip_ipython_magics(cell_src))
+    flags: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("--"):
+            flags.add(node.value)
+    return flags
+
+
+def test_tier3_notebook_valid_nbformat_tri_phase_guardrails_and_cli_parity():
+    raw = json.loads(TIER3_NB_PATH.read_text(encoding="utf-8"))
+    assert raw["nbformat"] == 4
+    assert raw["nbformat_minor"] >= 5
+    assert isinstance(raw["cells"], list) and len(raw["cells"]) >= 12
+    # Tri-phase notebook includes CPU High-RAM phases: must not hard-pin a GPU type in metadata
+    assert "gpuType" not in raw["metadata"].get("colab", {})
+
+    nb = nbformat.reads(TIER3_NB_PATH.read_text(encoding="utf-8"), as_version=4)
+    nbformat.validate(nb)
+
+    cell_sources = ["".join(cell.get("source", [])) for cell in raw["cells"]]
+    full_source = "\n".join(cell_sources)
+
+    # 3-phase RUN_PHASE split
+    for token in (
+        'VALID_PHASES = ("A_CPU_PREP", "B_L4_INFERENCE", "C_CPU_EVAL", "ALL")',
+        "TIER3_RUN_PHASE",
+        "_phase_enabled",
+        '"A_CPU_PREP"',
+        '"B_L4_INFERENCE"',
+        '"C_CPU_EVAL"',
+    ):
+        assert token in full_source
+
+    # L4 GPU guard & CPU-phase GPU warning
+    for token in (
+        "_require_l4_gpu",
+        '"L4" in gpu_name.upper()',
+        "total_gib >= 22.0",
+        "bf16_ok",
+        "_warn_if_gpu_for_cpu_phase",
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        "/content/hf_cache",
+    ):
+        assert token in full_source
+
+    # Runtime-unassign reminder & auto-unassign helpers
+    for token in (
+        "colab runtime unassign",
+        "UNASSIGN / DISCONNECT THE L4 GPU RUNTIME",
+        "should_auto_unassign",
+        "unassign_colab_runtime",
+    ):
+        assert token in full_source
+
+    # Zero embedded secrets + safe secret/Drive bootstrap
+    assert "/content/.env" in full_source
+    assert "load_colab_secrets" in full_source
+    assert "ensure_drive_mounted" in full_source
+    secret_patterns = (
+        r"\bhf_[A-Za-z0-9]{16,}\b",
+        r"\bghp_[A-Za-z0-9]{20,}\b",
+        r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+        r"\bsk-[A-Za-z0-9]{20,}\b",
+    )
+    for pat in secret_patterns:
+        assert not re.search(pat, full_source), f"Potential hardcoded secret matched {pat!r} in {TIER3_NB_PATH.name}"
+
+    # Exact CLI flag parity between Notebook 06 code/markdown invocations and script argparse parsers
+    prep_parser = _load_script_parser("prepare_tier3_clinical.py")
+    run_parser = _load_script_parser("run_tier3_clinical.py")
+    prep_opts = {opt for act in prep_parser._actions for opt in act.option_strings}
+    run_opts = {opt for act in run_parser._actions for opt in act.option_strings}
+
+    code_cells = dict(_load_code_cells(TIER3_NB_PATH))
+    prep_flags = _extract_cli_flags_from_code(code_cells[5])
+    infer_flags = _extract_cli_flags_from_code(code_cells[9])
+    eval_flags = _extract_cli_flags_from_code(code_cells[11])
+    assert prep_flags and prep_flags.issubset(prep_opts), f"Unexpected prep flags: {prep_flags - prep_opts}"
+    assert infer_flags and infer_flags.issubset(run_opts), f"Unexpected infer flags: {infer_flags - run_opts}"
+    assert eval_flags and eval_flags.issubset(run_opts), f"Unexpected eval flags: {eval_flags - run_opts}"
+
+    # Parse every `colab exec ... -c "..."` CLI equivalent in Cell 0 against the real parsers
+    cell0_cmds = re.findall(r'colab exec[^\n]*-c "([^"]+)"', cell_sources[0])
+    assert len(cell0_cmds) == 3
+    for cmd_str in cell0_cmds:
+        tokens = shlex.split(cmd_str)
+        script_idx = next(i for i, t in enumerate(tokens) if t.endswith(".py"))
+        script_name = Path(tokens[script_idx]).name
+        argv = tokens[script_idx + 1 :]
+        if script_name == "prepare_tier3_clinical.py":
+            parsed = prep_parser.parse_args(argv)
+            assert parsed.gse154826_mode == "balanced"
+        elif script_name == "run_tier3_clinical.py":
+            parsed = run_parser.parse_args(argv)
+            assert parsed.phase in ("inference", "eval")
+        else:
+            pytest.fail(f"Unexpected script referenced in Notebook 06 Cell 0: {script_name}")
+
+
+def test_tier3_notebook_split_phase_execution_has_no_undefined_names():
+    """Verify Setup + each of the 3 RUN_PHASE blocks run cleanly in fresh Colab runtimes (no F821/F811)."""
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(TIER3_NB_PATH)}
+
+    phase_a = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 5, 6))
+    _assert_no_ruff_name_errors(phase_a, label="06_tier3 Setup + Phase A (CPU prep)")
+
+    phase_b = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 8, 9))
+    _assert_no_ruff_name_errors(phase_b, label="06_tier3 Setup + Phase B (L4 inference)")
+
+    phase_c = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 11, 12))
+    _assert_no_ruff_name_errors(phase_c, label="06_tier3 Setup + Phase C (CPU eval)")
+
+    resume_qc = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 6))
+    _assert_no_ruff_name_errors(resume_qc, label="06_tier3 Setup + Gate 5 QC resume")
+
+    resume_summary = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 12))
+    _assert_no_ruff_name_errors(resume_summary, label="06_tier3 Setup + Phase C summary resume")
+
 
 

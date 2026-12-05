@@ -51,6 +51,7 @@ cross_validation:
         cohort: "GSE207422"
         group_key: "patient_id"
       - name: "cross_cohort_immune"
-        description: "Train on GSE207422 LUSC immune cells -> zero-shot test on GSE243013 LUSC immune cells, and vice versa"
+        description: "Train on GSE207422 LUSC immune cells -> zero-shot test on GSE243013 clean 151 anti-PD-1+chemo LUSC immune cells (paired with GSE154826 untreated baseline), and vice versa"
         cohorts: ["GSE207422", "GSE243013"]
+        untreated_immune_baseline: "GSE154826"
     compare_against_pretrained: "tisch"
