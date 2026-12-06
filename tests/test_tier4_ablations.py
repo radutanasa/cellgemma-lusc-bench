@@ -116,38 +116,71 @@ class _MockModel(torch.nn.Module):
         return torch.cat([base, gen], dim=1)
 
 
-def test_hf_quant_load_kwargs_pins_gpu0_and_explicit_float16_on_t4(monkeypatch: pytest.MonkeyPatch):
-    assert resolve_nf4_compute_dtype("auto", cuda_capability=(7, 5)) == torch.float16
+def test_hf_quant_load_kwargs_gemma4_overflow_safe_bf16_t4_fp32_and_torchao_int8(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Gemma 4 overflows float16 (>65504): auto NF4 compute MUST be float32 on T4 (SM 7.5) and bfloat16 on L4 (SM 8.9)
+    assert resolve_nf4_compute_dtype("auto", cuda_capability=(7, 5)) == torch.float32
     assert resolve_nf4_compute_dtype("auto", cuda_capability=(8, 9)) == torch.bfloat16
+    assert resolve_nf4_compute_dtype("float32") == torch.float32
+    assert resolve_nf4_compute_dtype("bfloat16") == torch.bfloat16
 
     class _FakeBnB:
         def __init__(self, **kw: Any) -> None:
             self.kw = kw
 
+    class _FakeTorchAoCfg:
+        def __init__(self, quant_type: Any = None, **kw: Any) -> None:
+            self.quant_type = quant_type
+            self.kw = kw
+
+    class _FakeInt8WO:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+
     fake_tf = types.ModuleType("transformers")
     fake_tf.BitsAndBytesConfig = _FakeBnB  # type: ignore[attr-defined]
+    fake_tf.TorchAoConfig = _FakeTorchAoCfg  # type: ignore[attr-defined]
+    fake_tao = types.ModuleType("torchao")
+    fake_tao_q = types.ModuleType("torchao.quantization")
+    fake_tao_q.Int8WeightOnlyConfig = _FakeInt8WO  # type: ignore[attr-defined]
+    fake_tao.quantization = fake_tao_q  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "torchao", fake_tao)
+    monkeypatch.setitem(sys.modules, "torchao.quantization", fake_tao_q)
 
-    # T4 (SM 7.5): BOTH nf4 and int8 MUST pin device_map={"": 0} (never "auto") & explicit float16 dtype
-    for prec in ("nf4", "int8"):
-        kw_t4 = build_quantization_load_kwargs(prec, cuda_capability=(7, 5))
-        assert kw_t4["device_map"] == {"": 0}
-        assert kw_t4["dtype"] == torch.float16
-        assert isinstance(kw_t4["quantization_config"], _FakeBnB)
-        if prec == "nf4":
-            assert kw_t4["quantization_config"].kw["bnb_4bit_compute_dtype"] == torch.float16
-            assert kw_t4["quantization_config"].kw["bnb_4bit_use_double_quant"] is True
-        else:
-            assert kw_t4["quantization_config"].kw["load_in_8bit"] is True
+    # T4 (SM 7.5) NF4: pinned GPU 0, model dtype=bfloat16 (2B/param, 1e38 range!), compute_dtype=float32 (overflow-proof!)
+    kw_t4_nf4 = build_quantization_load_kwargs("nf4", cuda_capability=(7, 5))
+    assert kw_t4_nf4["device_map"] == {"": 0}
+    assert kw_t4_nf4["dtype"] == torch.bfloat16
+    assert kw_t4_nf4["attn_implementation"] == "sdpa"
+    assert isinstance(kw_t4_nf4["quantization_config"], _FakeBnB)
+    assert kw_t4_nf4["quantization_config"].kw["bnb_4bit_compute_dtype"] == torch.float32
+    assert kw_t4_nf4["quantization_config"].kw["bnb_4bit_use_double_quant"] is True
 
-    # L4 (SM 8.9): explicit bfloat16 dtype & pinned GPU 0
-    kw_l4 = build_quantization_load_kwargs("nf4", cuda_capability=(8, 9))
-    assert kw_l4["device_map"] == {"": 0}
-    assert kw_l4["dtype"] == torch.bfloat16
-    assert kw_l4["quantization_config"].kw["bnb_4bit_compute_dtype"] == torch.bfloat16
+    # L4 (SM 8.9) NF4: pinned GPU 0, model dtype=bfloat16, native BF16 Tensor Core compute_dtype=bfloat16
+    kw_l4_nf4 = build_quantization_load_kwargs("nf4", cuda_capability=(8, 9))
+    assert kw_l4_nf4["device_map"] == {"": 0}
+    assert kw_l4_nf4["dtype"] == torch.bfloat16
+    assert kw_l4_nf4["quantization_config"].kw["bnb_4bit_compute_dtype"] == torch.bfloat16
+
+    # int8 (auto): prefers TorchAoConfig(Int8WeightOnlyConfig()) with bfloat16 (avoids LLM.int8 fp16 outlier overflow!)
+    kw_int8_auto = build_quantization_load_kwargs("int8", cuda_capability=(8, 9))
+    assert kw_int8_auto["device_map"] == {"": 0}
+    assert kw_int8_auto["dtype"] == torch.bfloat16
+    assert isinstance(kw_int8_auto["quantization_config"], _FakeTorchAoCfg)
+    assert isinstance(kw_int8_auto["quantization_config"].quant_type, _FakeInt8WO)
+
+    # int8 explicit bnb opt-in still works with dtype=bfloat16
+    kw_int8_bnb = build_quantization_load_kwargs("int8", int8_backend="bnb", cuda_capability=(8, 9))
+    assert kw_int8_bnb["dtype"] == torch.bfloat16
+    assert isinstance(kw_int8_bnb["quantization_config"], _FakeBnB)
+    assert kw_int8_bnb["quantization_config"].kw["load_in_8bit"] is True
 
     with pytest.raises(ValueError, match="Unsupported precision"):
         HFQuantConfig(precision="fp8")
+    with pytest.raises(ValueError, match="Unsupported int8_backend"):
+        HFQuantConfig(precision="int8", int8_backend="unknown")
 
 
 def test_hf_quant_runner_batched_repeats_resume_and_graceful_oom_handling(
@@ -228,6 +261,67 @@ def test_hf_quant_runner_batched_repeats_resume_and_graceful_oom_handling(
         vram_probe=lambda: {"peak_vram_allocated_gb": 14.6, "peak_vram_reserved_gb": 14.7},
     )
     assert oom_load is not None and oom_load["stage"] == "load" and oom_load["fits_in_16gb_t4"] is False
+
+    # 5. Non-OOM SM 7.5 Triton/kernel RuntimeError on int8 load captured cleanly as t4_incompatible=True
+    def _boom_triton(*a: Any, **kw: Any):
+        raise RuntimeError("Triton tl.dot bfloat16 kernel requires CUDA compute capability >= 8.0")
+
+    monkeypatch.setattr(hqr, "load_hf_quant_cellgemma", _boom_triton)
+    _, incompat_load = run_hf_quant_inference(
+        items[:1],
+        tmp_path / "quant_incompat.jsonl",
+        HFQuantConfig(precision="int8", num_repeats=3, batch_size=3),
+        vram_probe=lambda: {"peak_vram_allocated_gb": 12.2, "peak_vram_reserved_gb": 12.8},
+    )
+    assert incompat_load is not None
+    assert incompat_load["t4_incompatible"] is True
+    assert incompat_load["oom_on_gpu"] is False
+    assert incompat_load["fits_in_16gb_t4"] is False
+
+    # 6. Preflight 1-step forward catches NaN logits BEFORE generate() is ever called
+    class _NaNPreflightModel(_MockModel):
+        def forward(self, input_ids: torch.Tensor, **kwargs: Any):
+            bs, seq = input_ids.shape
+            logits = torch.zeros((bs, seq, 16), dtype=torch.float32)
+            logits[0, -1, 0] = float("nan")
+            return types.SimpleNamespace(logits=logits)
+
+    nan_model = _NaNPreflightModel()
+    _, preflight_fail = run_hf_quant_inference(
+        items[:1],
+        tmp_path / "quant_nan_preflight.jsonl",
+        HFQuantConfig(precision="nf4", num_repeats=3, batch_size=3),
+        model=nan_model,
+        tokenizer=tok,
+    )
+    assert preflight_fail is not None
+    assert preflight_fail["stage"] == "preflight"
+    assert preflight_fail["t4_incompatible"] is True
+    assert preflight_fail["fits_in_16gb_t4"] is False
+    assert nan_model.generate_calls == 0
+
+    # 7. Non-OOM batched ValueError at num_return_sequences=3 falls back cleanly to sequential bs=1
+    class _BatchCacheBugModel(_MockModel):
+        def forward(self, input_ids: torch.Tensor, **kwargs: Any):
+            return types.SimpleNamespace(logits=torch.zeros((input_ids.shape[0], input_ids.shape[1], 16)))
+
+        def generate(self, input_ids: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+            if int(kwargs.get("num_return_sequences", 1)) > 1:
+                self.seen_num_return_sequences.append(int(kwargs["num_return_sequences"]))
+                raise ValueError("shared_kv_states batch size mismatch for num_return_sequences=3")
+            return super().generate(input_ids, **kwargs)
+
+    bug_model = _BatchCacheBugModel()
+    res_bug, oom_bug = run_hf_quant_inference(
+        items[:1],
+        tmp_path / "quant_batch_fb.jsonl",
+        HFQuantConfig(precision="nf4", num_repeats=3, batch_size=3),
+        model=bug_model,
+        tokenizer=tok,
+    )
+    assert oom_bug is None
+    assert "p1" in res_bug and len(res_bug["p1"]["generations"]) == 3
+    assert bug_model.seen_num_return_sequences == [3, 1, 1, 1]
 
 
 def _build_synthetic_tiers(tmp_path: Path):

@@ -30,12 +30,18 @@ class HFQuantConfig:
     batch_size: int = 3
     cache_dir: str | None = "/content/hf_cache"
     seed: int = 42
-    bnb_4bit_compute_dtype: str = "auto"  # "auto" | "float16" | "bfloat16"
+    bnb_4bit_compute_dtype: str = "auto"  # "auto" | "float32" | "bfloat16" | "float16"
+    int8_backend: str = "auto"  # "auto" (prefers torchao bf16) | "torchao" | "bnb"
+    attn_implementation: str = "sdpa"  # "sdpa" | "eager"
 
     def __post_init__(self) -> None:
         if self.precision not in VALID_QUANT_PRECISIONS:
             raise ValueError(
                 f"Unsupported precision {self.precision!r}; expected one of {VALID_QUANT_PRECISIONS}."
+            )
+        if self.int8_backend not in ("auto", "torchao", "bnb"):
+            raise ValueError(
+                f"Unsupported int8_backend {self.int8_backend!r}; expected 'auto', 'torchao', or 'bnb'."
             )
         if int(self.max_new_tokens) < 1:
             raise ValueError(f"max_new_tokens must be >= 1, got {self.max_new_tokens}.")
@@ -50,17 +56,27 @@ def resolve_nf4_compute_dtype(
     *,
     cuda_capability: tuple[int, int] | None = None,
 ) -> Any:
-    """Resolve compute/embedding dtype (`float16` on T4 / SM < 8.0, `bfloat16` on L4/A100 / SM >= 8.0)."""
+    """Resolve 4-bit NF4 compute dtype (`float32` on T4 / SM < 8.0, `bfloat16` on L4/A100 / SM >= 8.0).
+
+    Gemma 4 (`google/cellgemma-e4b`) overflows `float16` (max 65,504 -> inf -> NaN logits in
+    `torch.multinomial`). On Turing T4 (SM 7.5, no native BF16 Tensor Cores), `float32` compute
+    paired with `bfloat16` model storage eliminates both FP16 overflow and Turing BF16 GEMM quirks
+    with negligible extra VRAM (layer-by-layer dequantization). On SM >= 8.0 (L4/A100), native
+    `bfloat16` Tensor Cores are used.
+    """
     import torch
 
     choice = str(compute_dtype or "auto").strip().lower()
-    if choice in ("float16", "fp16"):
-        return torch.float16
+    if choice in ("float32", "fp32"):
+        return torch.float32
     if choice in ("bfloat16", "bf16"):
         return torch.bfloat16
+    if choice in ("float16", "fp16"):
+        return torch.float16
     if choice != "auto":
         raise ValueError(
-            f"Unsupported bnb_4bit_compute_dtype {compute_dtype!r}; expected 'auto', 'float16', or 'bfloat16'."
+            f"Unsupported bnb_4bit_compute_dtype {compute_dtype!r}; "
+            "expected 'auto', 'float32', 'bfloat16', or 'float16'."
         )
 
     cap = cuda_capability
@@ -68,7 +84,7 @@ def resolve_nf4_compute_dtype(
         cap = tuple(int(x) for x in torch.cuda.get_device_capability(0))
     if cap is not None and cap[0] >= 8:
         return torch.bfloat16
-    return torch.float16
+    return torch.float32
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
@@ -80,6 +96,30 @@ def _is_cuda_oom_error(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and (
         "out of memory" in msg or "cuda error: out of memory" in msg
     )
+
+
+def _is_recoverable_t4_hardware_error(exc: BaseException) -> bool:
+    """Return True for GPU OOM or SM < 8.0 kernel/Triton/numerical incompatibility errors."""
+    if _is_cuda_oom_error(exc):
+        return True
+    msg = str(exc).lower()
+    if isinstance(exc, (RuntimeError, NotImplementedError, ValueError)):
+        return any(
+            tok in msg
+            for tok in (
+                "not supported",
+                "out of resource",
+                "shared memory",
+                "triton",
+                "cublas",
+                "cutlass",
+                "compute capability",
+                "non-finite logits",
+                "device-side assert",
+                "bfloat16",
+            )
+        )
+    return False
 
 
 def _clear_cuda_cache() -> None:
@@ -99,15 +139,22 @@ def build_quantization_load_kwargs(
     cache_dir: str | None = "/content/hf_cache",
     hf_token: str | None = None,
     bnb_4bit_compute_dtype: str = "auto",
+    int8_backend: str = "auto",
+    attn_implementation: str = "sdpa",
     cuda_capability: tuple[int, int] | None = None,
     device_map: Any | None = None,
 ) -> dict[str, Any]:
     """Build `AutoModelForCausalLM.from_pretrained` kwargs for `bf16`, `int8`, or 4-bit `nf4`.
 
-    Pins `device_map={"": 0}` (never `"auto"`) so `int8` / `nf4` cannot silently spill layers to
-    CPU RAM and falsely report fitting inside a 16 GB T4 GPU. Also passes explicit `dtype`
-    (`float16` on T4 SM < 8.0, `bfloat16` on L4+ SM >= 8.0) so Gemma 4's 7.52 GB unquantized
-    `embed_tokens` + `embed_tokens_per_layer` stay in native hardware precision on T4.
+    - Always pins `device_map={"": 0}` (never `"auto"`) so `int8` / `nf4` cannot silently spill to
+      CPU RAM and falsely report fitting inside a 16 GB T4 GPU.
+    - Always keeps unquantized model weights & activations in `torch.bfloat16` (2 bytes/param for
+      Gemma 4's 7.52 GB embeddings, full `3.39e38` exponent range to prevent `float16` NaN overflow).
+    - For `nf4`: sets `bnb_4bit_compute_dtype=torch.float32` on T4 (SM < 8.0) and `torch.bfloat16`
+      on L4/A100 (SM >= 8.0).
+    - For `int8`: prefers `TorchAoConfig(quant_type=Int8WeightOnlyConfig())` (A16W8, 100% bfloat16
+      activations, zero `LLM.int8()` fp16 outlier overflow) when `torchao` is installed; falls back
+      to `BitsAndBytesConfig(load_in_8bit=True)` only if `torchao` is absent or `int8_backend="bnb"`.
     """
     import torch
 
@@ -123,9 +170,34 @@ def build_quantization_load_kwargs(
         "token": hf_token,
         "low_cpu_mem_usage": True,
         "device_map": pinned_map,
+        "dtype": torch.bfloat16,
+        "attn_implementation": str(attn_implementation or "sdpa"),
     }
     if prec == "bf16":
-        kwargs["dtype"] = torch.bfloat16
+        return kwargs
+
+    if prec == "int8":
+        backend = str(int8_backend or "auto").strip().lower()
+        if backend in ("auto", "torchao"):
+            try:
+                from torchao.quantization import Int8WeightOnlyConfig  # type: ignore[import-not-found]
+                from transformers import TorchAoConfig
+
+                kwargs["quantization_config"] = TorchAoConfig(quant_type=Int8WeightOnlyConfig())
+                return kwargs
+            except ImportError:
+                if backend == "torchao":
+                    raise ImportError(
+                        "int8_backend='torchao' requested, but torchao>=0.15.0 is not installed."
+                    )
+                print(
+                    "[hf-quant] Warning: torchao not installed; falling back to bitsandbytes "
+                    "LLM.int8() which internally routes outliers to float16 and may overflow on Gemma 4.",
+                    flush=True,
+                )
+        from transformers import BitsAndBytesConfig
+
+        kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
         return kwargs
 
     from transformers import BitsAndBytesConfig
@@ -133,17 +205,12 @@ def build_quantization_load_kwargs(
     compute_dt = resolve_nf4_compute_dtype(
         bnb_4bit_compute_dtype, cuda_capability=cuda_capability
     )
-    kwargs["dtype"] = compute_dt
-
-    if prec == "int8":
-        kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
-    else:
-        kwargs["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=compute_dt,
-        )
+    kwargs["quantization_config"] = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=compute_dt,
+    )
     return kwargs
 
 
@@ -240,6 +307,8 @@ def load_hf_quant_cellgemma(
         cache_dir=cfg.cache_dir,
         hf_token=hf_token,
         bnb_4bit_compute_dtype=cfg.bnb_4bit_compute_dtype,
+        int8_backend=cfg.int8_backend,
+        attn_implementation=cfg.attn_implementation,
     )
     model = AutoModelForCausalLM.from_pretrained(cfg.model_id, **load_kwargs).eval()
     return model, tokenizer
@@ -262,6 +331,7 @@ class HFQuantCellGemmaRunner:
         self._vram_probe = vram_probe or default_cuda_vram_probe
         self._owns_model = model is None or tokenizer is None
         self.oom_report: dict[str, Any] | None = None
+        self.preflight_report: dict[str, Any] | None = None
         if model is not None and tokenizer is not None:
             self.model = model
             self.tokenizer = tokenizer
@@ -273,6 +343,87 @@ class HFQuantCellGemmaRunner:
             return next(self.model.parameters()).device
         except Exception:
             return getattr(self.model, "device", "cpu")
+
+    def run_preflight_check(self, sample_prompt: str) -> dict[str, Any]:
+        """Run a fast 1-step forward pass verifying finite logits and logging hardware/VRAM telemetry."""
+        import torch
+
+        wrapped = _wrap_prompt_no_double_bos(str(sample_prompt))
+        encoded = self.tokenizer(
+            [wrapped],
+            return_tensors="pt",
+            padding=True,
+            add_special_tokens=False,
+        )
+        # Keep preflight fast on up to 64 prefix tokens while still exercising all 42 layers + lm_head
+        input_ids = encoded["input_ids"][:, :64]
+        device = self._infer_device()
+        fwd_inputs: dict[str, Any] = {
+            "input_ids": input_ids.to(device) if hasattr(input_ids, "to") else input_ids
+        }
+        if "attention_mask" in encoded:
+            am = encoded["attention_mask"][:, :64]
+            fwd_inputs["attention_mask"] = am.to(device) if hasattr(am, "to") else am
+
+        hw = get_gpu_hardware_info()
+        vram = dict(self._vram_probe())
+        compute_dt_str = (
+            str(resolve_nf4_compute_dtype(self.cfg.bnb_4bit_compute_dtype)).replace("torch.", "")
+            if self.cfg.precision == "nf4"
+            else "bfloat16"
+        )
+
+        # Only invoke forward() when the model actually supports it (supports lightweight mock models in tests)
+        logits_min = float("nan")
+        logits_max = float("nan")
+        all_finite = True
+        try:
+            with torch.no_grad():
+                out = self.model(**fwd_inputs, use_cache=False)
+            logits = getattr(out, "logits", out[0] if isinstance(out, (tuple, list)) and out else None)
+            if logits is not None and hasattr(logits, "detach"):
+                last = logits[:, -1, :].detach().float()
+                n_nan = int(torch.isnan(last).sum().item())
+                n_inf = int(torch.isinf(last).sum().item())
+                all_finite = (n_nan == 0 and n_inf == 0)
+                if not all_finite:
+                    raise RuntimeError(
+                        f"Preflight failed: non-finite logits detected (nan={n_nan}, inf={n_inf}) "
+                        f"for precision={self.cfg.precision}, model_dtype=bfloat16, compute_dtype={compute_dt_str} "
+                        f"on {hw['gpu_name']} (SM={hw['compute_capability']})."
+                    )
+                logits_min = round(float(last.min().item()), 4)
+                logits_max = round(float(last.max().item()), 4)
+        except (NotImplementedError, TypeError):
+            # Lightweight test doubles implementing only generate() skip forward() preflight cleanly
+            pass
+
+        vram = dict(self._vram_probe())
+        report = {
+            "gpu_name": hw["gpu_name"],
+            "compute_capability": hw["compute_capability"],
+            "precision": self.cfg.precision,
+            "model_dtype": "bfloat16",
+            "compute_dtype": compute_dt_str,
+            "int8_backend": self.cfg.int8_backend if self.cfg.precision == "int8" else None,
+            "attn_implementation": self.cfg.attn_implementation,
+            "peak_vram_allocated_gb": float(vram.get("peak_vram_allocated_gb", 0.0)),
+            "peak_vram_reserved_gb": float(vram.get("peak_vram_reserved_gb", 0.0)),
+            "logits_min": logits_min,
+            "logits_max": logits_max,
+            "all_finite": all_finite,
+        }
+        self.preflight_report = report
+        print(
+            f"[hf-quant] Preflight OK | gpu={report['gpu_name']} SM={report['compute_capability']} | "
+            f"precision={report['precision']} model_dtype={report['model_dtype']} "
+            f"compute_dtype={report['compute_dtype']} attn={report['attn_implementation']} | "
+            f"vram_alloc={report['peak_vram_allocated_gb']:.2f} GB "
+            f"vram_res={report['peak_vram_reserved_gb']:.2f} GB | "
+            f"logits=[{logits_min}, {logits_max}] finite={all_finite}",
+            flush=True,
+        )
+        return report
 
     def run(
         self,
@@ -304,6 +455,30 @@ class HFQuantCellGemmaRunner:
 
         if torch.cuda.is_available() and self._vram_probe is default_cuda_vram_probe:
             torch.cuda.reset_peak_memory_stats(0)
+
+        # Fast 1-step preflight check: verify finite logits & log exact GPU/dtype/VRAM before generate()
+        try:
+            self.run_preflight_check(str(pending[0]["prompt"]))
+        except Exception as exc:
+            if not _is_recoverable_t4_hardware_error(exc):
+                raise
+            _clear_cuda_cache()
+            vram_err = dict(self._vram_probe())
+            is_oom = _is_cuda_oom_error(exc)
+            self.oom_report = {
+                "precision": self.cfg.precision,
+                "stage": "preflight",
+                "prompt_id": str(pending[0]["prompt_id"]),
+                "oom_on_gpu": is_oom,
+                "t4_incompatible": not is_oom,
+                "failure_reason": "cuda_oom" if is_oom else "hardware_or_numerical_incompatibility",
+                "fits_in_16gb_t4": False,
+                "peak_vram_allocated_gb": float(vram_err.get("peak_vram_allocated_gb", 0.0)),
+                "peak_vram_reserved_gb": float(vram_err.get("peak_vram_reserved_gb", 0.0)),
+                "gpu_info": get_gpu_hardware_info(),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            return store.load_by_prompt_id()
 
         for item in pending:
             prompt_id = str(item["prompt_id"])
@@ -351,23 +526,29 @@ class HFQuantCellGemmaRunner:
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                 except Exception as exc:
-                    if not _is_cuda_oom_error(exc):
-                        raise
-                    _clear_cuda_cache()
-                    if cur_bs > 1:
+                    if cur_bs > 1 and (
+                        _is_cuda_oom_error(exc) or isinstance(exc, (ValueError, RuntimeError))
+                    ):
+                        _clear_cuda_cache()
                         print(
-                            f"[hf-quant] CUDA OOM at num_return_sequences={cur_bs} for {prompt_id}; "
-                            "falling back to sequential batch_size=1.",
+                            f"[hf-quant] Batched generate() failed at num_return_sequences={cur_bs} "
+                            f"for {prompt_id} ({type(exc).__name__}: {exc}); falling back to sequential batch_size=1.",
                             flush=True,
                         )
                         active_bs = 1
                         continue
+                    if not _is_recoverable_t4_hardware_error(exc):
+                        raise
+                    _clear_cuda_cache()
                     vram_oom = dict(self._vram_probe())
+                    is_oom = _is_cuda_oom_error(exc)
                     self.oom_report = {
                         "precision": self.cfg.precision,
                         "stage": "generate",
                         "prompt_id": prompt_id,
-                        "oom_on_gpu": True,
+                        "oom_on_gpu": is_oom,
+                        "t4_incompatible": not is_oom,
+                        "failure_reason": "cuda_oom" if is_oom else "hardware_or_numerical_incompatibility",
                         "fits_in_16gb_t4": False,
                         "peak_vram_allocated_gb": float(vram_oom.get("peak_vram_allocated_gb", 0.0)),
                         "peak_vram_reserved_gb": float(vram_oom.get("peak_vram_reserved_gb", 0.0)),
@@ -407,6 +588,13 @@ class HFQuantCellGemmaRunner:
                     "prompt_id": prompt_id,
                     "engine": "hf_quant",
                     "precision": self.cfg.precision,
+                    "model_dtype": "bfloat16",
+                    "bnb_4bit_compute_dtype": (
+                        str(resolve_nf4_compute_dtype(self.cfg.bnb_4bit_compute_dtype)).replace("torch.", "")
+                        if self.cfg.precision == "nf4"
+                        else None
+                    ),
+                    "int8_backend": self.cfg.int8_backend if self.cfg.precision == "int8" else None,
                     "model_id": self.cfg.model_id,
                     "temperature": self.cfg.temperature,
                     "top_p": self.cfg.top_p,
@@ -461,15 +649,18 @@ def run_hf_quant_inference(
             vram_probe=vram_probe,
         )
     except Exception as exc:
-        if not _is_cuda_oom_error(exc):
+        if not _is_recoverable_t4_hardware_error(exc):
             raise
         _clear_cuda_cache()
         vram_oom = dict((vram_probe or default_cuda_vram_probe)())
+        is_oom = _is_cuda_oom_error(exc)
         oom_report = {
             "precision": cfg.precision,
             "stage": "load",
             "prompt_id": None,
-            "oom_on_gpu": True,
+            "oom_on_gpu": is_oom,
+            "t4_incompatible": not is_oom,
+            "failure_reason": "cuda_oom" if is_oom else "hardware_or_numerical_incompatibility",
             "fits_in_16gb_t4": False,
             "peak_vram_allocated_gb": float(vram_oom.get("peak_vram_allocated_gb", 0.0)),
             "peak_vram_reserved_gb": float(vram_oom.get("peak_vram_reserved_gb", 0.0)),

@@ -818,7 +818,7 @@ def evaluate_quantization_ablation(
                 is_leakage_control=ds.is_leakage_control or None,
             )
             tele = _summarize_telemetry(ds.telemetry_by_id, ds.item_ids)
-            t4_oom = bool(oom_info and oom_info.get("oom_on_gpu"))
+            t4_oom = bool(oom_info and (oom_info.get("oom_on_gpu") or oom_info.get("t4_incompatible")))
             if t4_oom:
                 tele["fits_in_16gb_t4"] = False
             row = {
@@ -844,7 +844,7 @@ def evaluate_quantization_ablation(
     # Also emit explicit OOM rows for precisions that OOMed on T4 and have no fallback checkpoint yet
     evaluated_precs = {str(r["precision"]) for r in raw_rows}
     for prec_key, oom_info in oom_map.items():
-        if prec_key in evaluated_precs or not oom_info.get("oom_on_gpu"):
+        if prec_key in evaluated_precs or not (oom_info.get("oom_on_gpu") or oom_info.get("t4_incompatible")):
             continue
         raw_rows.append(
             {

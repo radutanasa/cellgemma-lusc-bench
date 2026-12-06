@@ -719,6 +719,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--topk-grid", type=int, nargs="+", default=list(DEFAULT_TOPK_GRID))
     parser.add_argument("--quant-num-repeats", type=int, default=3, help="Repeats M per prompt in HF quant phase (default: 3).")
     parser.add_argument("--quant-batch-size", type=int, default=3, help="Batched num_return_sequences in HF quant phase (default: 3, auto OOM fallback to 1).")
+    parser.add_argument("--bnb-4bit-compute-dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto", help="NF4 compute dtype (auto: float32 on T4 SM<8.0 to avoid Gemma 4 fp16 overflow, bfloat16 on L4+).")
+    parser.add_argument("--int8-backend", choices=("auto", "torchao", "bnb"), default="auto", help="8-bit backend (auto: prefers torchao Int8WeightOnlyConfig in bfloat16 to avoid LLM.int8 fp16 overflow).")
+    parser.add_argument("--attn-implementation", choices=("sdpa", "eager"), default="sdpa", help="HF attention backend (default: sdpa; use eager if SM 7.5 SDPA fallback needs override).")
     parser.add_argument("--num-repeats", type=int, default=3, help="Repeats M per prompt in L4 sensitivity phase (default: 3).")
     parser.add_argument("--use-quant-subset-for-sensitivity", action=argparse.BooleanOptionalAction, default=True, help="Run L4 sensitivity on the compact 30-prompt stratified subset (default: True).")
     parser.add_argument("--run-int8-on-l4", action="store_true", default=False, help="After L4 vLLM closes in sensitivity_l4, also run HF int8 quantization on L4 (preserving any T4 OOM record).")
@@ -935,6 +938,9 @@ def _run_quant_precisions(
             batch_size=int(args.quant_batch_size),
             cache_dir=str(args.hf_cache_dir),
             seed=int(args.seed),
+            bnb_4bit_compute_dtype=str(getattr(args, "bnb_4bit_compute_dtype", "auto")),
+            int8_backend=str(getattr(args, "int8_backend", "auto")),
+            attn_implementation=str(getattr(args, "attn_implementation", "sdpa")),
         )
         out_jsonl = out_dir / f"quant_{prec_str}_generations.jsonl"
         uniq_jsonl = out_dir / f"quant_{prec_str}_unique_generations.jsonl"
@@ -949,17 +955,20 @@ def _run_quant_precisions(
             resume=bool(args.resume),
         )
 
-        if oom_report is not None and oom_report.get("oom_on_gpu"):
+        if oom_report is not None and (oom_report.get("oom_on_gpu") or oom_report.get("t4_incompatible")):
             oom_fname = f"quant_{prec_str}_t4_oom.json" if is_t4_run else f"quant_{prec_str}_oom.json"
             oom_path = atomic_write_json(out_dir / oom_fname, oom_report)
+            reason = str(oom_report.get("failure_reason", "cuda_oom"))
             print(
-                f"[tier4-quant] HONEST CUDA OOM recorded for precision={prec_str} "
-                f"(fits_in_16gb_t4=False) -> {oom_path}",
+                f"[tier4-quant] T4 failure captured cleanly for precision={prec_str} "
+                f"(reason={reason}, fits_in_16gb_t4=False) -> {oom_path}",
                 flush=True,
             )
             per_prec_summary[prec_str] = {
                 "n_completed": len(fanned),
-                "oom_on_gpu": True,
+                "oom_on_gpu": bool(oom_report.get("oom_on_gpu", False)),
+                "t4_incompatible": bool(oom_report.get("t4_incompatible", False)),
+                "failure_reason": reason,
                 "oom_report_json": str(oom_path),
                 "fits_in_16gb_t4": False,
                 "peak_vram_allocated_gb": float(oom_report.get("peak_vram_allocated_gb", 0.0)),
