@@ -24,6 +24,7 @@ TIER2_NB_PATH = NOTEBOOKS_DIR / "03_tier2_geo_lusc_prep.ipynb"
 TIER2_INF_NB_PATH = NOTEBOOKS_DIR / "04_tier2_inference_and_baselines.ipynb"
 TIER2_DEC_NB_PATH = NOTEBOOKS_DIR / "05_tier2_lusc_bulk_decoder.ipynb"
 TIER3_NB_PATH = NOTEBOOKS_DIR / "06_tier3_clinical_lusc.ipynb"
+TIER4_NB_PATH = NOTEBOOKS_DIR / "07_tier4_ablations.ipynb"
 ALL_NOTEBOOKS = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
 
 
@@ -584,6 +585,69 @@ def test_tier3_notebook_split_phase_execution_has_no_undefined_names():
 
     resume_summary = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 12))
     _assert_no_ruff_name_errors(resume_summary, label="06_tier3 Setup + Phase C summary resume")
+
+
+def test_tier4_notebook_valid_nbformat_quad_phase_guardrails_and_cli_parity():
+    raw = json.loads(TIER4_NB_PATH.read_text(encoding="utf-8"))
+    assert raw["nbformat"] == 4
+    assert raw["nbformat_minor"] >= 5
+    assert isinstance(raw["cells"], list) and len(raw["cells"]) >= 10
+    assert "gpuType" not in raw["metadata"].get("colab", {})
+    assert raw["metadata"]["colab"]["name"] == "07_tier4_ablations.ipynb"
+
+    nb = nbformat.reads(TIER4_NB_PATH.read_text(encoding="utf-8"), as_version=4)
+    nbformat.validate(nb)
+
+    cell_sources = ["".join(cell.get("source", [])) for cell in raw["cells"]]
+    full_source = "\n".join(cell_sources)
+
+    for token in (
+        'VALID_PHASES = ("A_POSTHOC_CPU", "B_QUANT_T4", "C_SENSITIVITY_L4", "D_EVAL_CPU", "ALL")',
+        "TIER4_RUN_PHASE",
+        "_phase_enabled",
+        "_warn_if_gpu_for_cpu_phase",
+        "_require_t4_gpu",
+        "_require_l4_gpu",
+        "_run_streaming",
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        "/content/hf_cache",
+        "/content/.env",
+        "load_colab_secrets",
+        "ensure_drive_mounted",
+        "should_auto_unassign",
+        "unassign_colab_runtime",
+    ):
+        assert token in full_source
+
+    t4_parser = _load_script_parser("run_tier4_ablations.py")
+    t4_opts = {opt for act in t4_parser._actions for opt in act.option_strings}
+    code_cells = dict(_load_code_cells(TIER4_NB_PATH))
+    for c_idx in (4, 6, 8, 10):
+        flags = _extract_cli_flags_from_code(code_cells[c_idx])
+        assert flags and flags.issubset(t4_opts), f"Unexpected flags in Cell {c_idx}: {flags - t4_opts}"
+
+    cell0_cmds = re.findall(r'colab exec[^\n]*-c "([^"]+)"', cell_sources[0])
+    assert len(cell0_cmds) == 4
+    for cmd_str in cell0_cmds:
+        tokens = shlex.split(cmd_str)
+        script_idx = next(i for i, t in enumerate(tokens) if t.endswith(".py"))
+        assert Path(tokens[script_idx]).name == "run_tier4_ablations.py"
+        parsed = t4_parser.parse_args(tokens[script_idx + 1 :])
+        assert parsed.phase in ("posthoc_cpu", "quant_t4", "sensitivity_l4", "eval_cpu")
+
+
+def test_tier4_notebook_split_phase_execution_has_no_undefined_names():
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(TIER4_NB_PATH)}
+    for label, idxs in (
+        ("07_tier4 Phase A posthoc_cpu", (2, 4)),
+        ("07_tier4 Phase B quant_t4", (2, 6)),
+        ("07_tier4 Phase C sensitivity_l4", (2, 8)),
+        ("07_tier4 Phase D eval_cpu", (2, 10)),
+        ("07_tier4 full sequential", (2, 4, 6, 8, 10)),
+    ):
+        code = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in idxs)
+        _assert_no_ruff_name_errors(code, label=label)
+
 
 
 
