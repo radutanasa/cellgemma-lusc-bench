@@ -54,6 +54,7 @@ class TierEvalDataset:
     compartments: list[str] = field(default_factory=list)
     is_leakage_control: list[bool] = field(default_factory=list)
     telemetry_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
+    valid_genes_by_id: dict[str, set[str]] = field(default_factory=dict)
 
 
 def _finite_mean(values: Sequence[float]) -> float:
@@ -140,6 +141,7 @@ def build_tier4_probe_manifest(
     n_tier1: int = 25,
     n_tier2: int = 31,
     n_tier3_unseen: int = 24,
+    quant_probe_per_tier: int = 10,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Build deterministic stratified Tier 4 probe manifests across cached Tiers 1-3 bundles."""
@@ -244,6 +246,57 @@ def build_tier4_probe_manifest(
         )
         manifest["tier3"] = leak_items + [unseen_pool[i][1] for i in sel_unseen]
 
+    # --- Compact stratified quantization / sensitivity subset (default: 10 per tier = 30 total) ---
+    q_per = max(1, int(quant_probe_per_tier))
+    q_t1_idx = _stratified_sample_indices(
+        [str(x["plate"]) for x in manifest["tier1"]],
+        min(q_per, len(manifest["tier1"])),
+        sort_keys=[float(x["split_half_r"]) for x in manifest["tier1"]],
+        seed=seed + 10,
+    )
+    q_t1 = [manifest["tier1"][i] for i in q_t1_idx]
+
+    q_t2_idx = _stratified_sample_indices(
+        [str(x["stratum"]) for x in manifest["tier2"]],
+        min(q_per, len(manifest["tier2"])),
+        sort_keys=[str(x["item_id"]) for x in manifest["tier2"]],
+        seed=seed + 11,
+    )
+    q_t2 = [manifest["tier2"][i] for i in q_t2_idx]
+
+    t3_leak_all = [x for x in manifest["tier3"] if x["is_leakage_control"]]
+    t3_unseen_all = [x for x in manifest["tier3"] if not x["is_leakage_control"]]
+    q_t3_unseen_n = max(0, q_per - len(t3_leak_all))
+    # Balance unseen Tier 3 quant subset evenly across GSE207422 and GSE243013_vs_GSE154826 compartments
+    q_t3_g20 = [x for x in t3_unseen_all if str(x["cohort_id"]) == "GSE207422"]
+    q_t3_g24 = [x for x in t3_unseen_all if str(x["cohort_id"]) != "GSE207422"]
+    q_t3_g24_prim = [x for x in q_t3_g24 if x.get("is_primary_chemo_io", True)] or q_t3_g24
+    n_g20 = min(len(q_t3_g20), q_t3_unseen_n // 2)
+    n_g24 = min(len(q_t3_g24_prim), q_t3_unseen_n - n_g20)
+    if n_g20 + n_g24 < q_t3_unseen_n:
+        n_g20 = min(len(q_t3_g20), q_t3_unseen_n - n_g24)
+    sel_g20 = _stratified_sample_indices(
+        [str(x["compartment"]) for x in q_t3_g20], n_g20, sort_keys=[str(x["item_id"]) for x in q_t3_g20], seed=seed + 12
+    )
+    sel_g24 = _stratified_sample_indices(
+        [str(x["compartment"]) for x in q_t3_g24_prim], n_g24, sort_keys=[str(x["item_id"]) for x in q_t3_g24_prim], seed=seed + 13
+    )
+    q_t3 = list(t3_leak_all[:q_per]) + [q_t3_g20[i] for i in sel_g20] + [q_t3_g24_prim[i] for i in sel_g24]
+
+    manifest["quant_subset"] = {
+        "tier1": q_t1,
+        "tier2": q_t2,
+        "tier3": q_t3,
+        "counts": {
+            "tier1": len(q_t1),
+            "tier2": len(q_t2),
+            "tier3": len(q_t3),
+            "tier3_leakage": sum(1 for x in q_t3 if x["is_leakage_control"]),
+            "tier3_unseen": sum(1 for x in q_t3 if not x["is_leakage_control"]),
+            "total": len(q_t1) + len(q_t2) + len(q_t3),
+        },
+    }
+
     manifest["counts"] = {
         "tier1": len(manifest["tier1"]),
         "tier2": len(manifest["tier2"]),
@@ -251,6 +304,7 @@ def build_tier4_probe_manifest(
         "tier3_leakage": sum(1 for x in manifest["tier3"] if x["is_leakage_control"]),
         "tier3_unseen": sum(1 for x in manifest["tier3"] if not x["is_leakage_control"]),
         "total": len(manifest["tier1"]) + len(manifest["tier2"]) + len(manifest["tier3"]),
+        "quant_total": manifest["quant_subset"]["counts"]["total"],
     }
     return manifest
 
@@ -382,6 +436,7 @@ def _decode_dataset_repeats(
     for i, item_id in enumerate(dataset.item_ids):
         gens = dataset.generations_by_id.get(item_id, [])
         t_flags = dataset.is_truncated_by_id.get(item_id, [False] * len(gens))
+        item_valid_genes = dataset.valid_genes_by_id.get(item_id, valid_gene_set)
         if not gens:
             zero_vec = (dataset.base_expr[i] - dataset.ctrl_expr[i]).astype(np.float32)
             per_item_repeats.append(zero_vec.reshape(1, -1))
@@ -398,7 +453,7 @@ def _decode_dataset_repeats(
             )
             parsed = parse_residual_genes(
                 txt,
-                valid_genes=valid_gene_set,
+                valid_genes=item_valid_genes,
                 is_truncated=is_t,
                 apply_truncation_clamp=apply_truncation_clamp,
                 clamp_floor=clamp_floor,
@@ -543,11 +598,17 @@ def evaluate_truncation_ablation(
                 t_gens: list[str] = []
                 t_flags: list[bool] = []
                 for idx_r, txt in enumerate(gens):
-                    t_txt, was_t, _, _, t_mode = truncate_generation_to_token_budget(
-                        txt, budget, tokenizer=tokenizer
-                    )
-                    tok_modes.add(t_mode)
                     orig_t = bool(orig_flags[idx_r]) if idx_r < len(orig_flags) else False
+                    if budget >= max_budget and not orig_t:
+                        # Generation finished natively under full budget: never spuriously clip
+                        t_txt = str(txt or "").strip()
+                        was_t = False
+                        t_mode = "hf_tokenizer" if tokenizer is not None else "deterministic_approx"
+                    else:
+                        t_txt, was_t, _, _, t_mode = truncate_generation_to_token_budget(
+                            txt, budget, tokenizer=tokenizer
+                        )
+                    tok_modes.add(t_mode)
                     t_gens.append(t_txt)
                     t_flags.append(bool(was_t or (budget >= max_budget and orig_t)))
                 trunc_gens_by_id[item_id] = t_gens
@@ -568,6 +629,7 @@ def evaluate_truncation_ablation(
                 decoder_name=ds.decoder_name,
                 compartments=ds.compartments,
                 is_leakage_control=ds.is_leakage_control,
+                valid_genes_by_id=ds.valid_genes_by_id,
             )
 
             for apply_clamp in clamp_modes:
@@ -734,13 +796,17 @@ def evaluate_quantization_ablation(
     datasets_by_precision: Mapping[str, Sequence[TierEvalDataset]],
     *,
     reference_precision: str = "bf16",
+    oom_reports: Mapping[str, Mapping[str, Any]] | None = None,
     device: str = "cpu",
 ) -> list[dict[str, Any]]:
-    """Evaluate `bf16` reference vs `int8` and `nf4` quantization accuracy, VRAM, and throughput."""
+    """Evaluate `bf16` reference vs `int8` and `nf4` quantization accuracy, VRAM, and T4 fit."""
     raw_rows: list[dict[str, Any]] = []
     ref_by_tier: dict[str, dict[str, Any]] = {}
+    oom_map = {str(k): dict(v) for k, v in (oom_reports or {}).items()}
 
     for precision, ds_list in datasets_by_precision.items():
+        prec_key = str(precision)
+        oom_info = oom_map.get(prec_key)
         for ds in ds_list:
             if not ds.item_ids:
                 continue
@@ -752,9 +818,12 @@ def evaluate_quantization_ablation(
                 is_leakage_control=ds.is_leakage_control or None,
             )
             tele = _summarize_telemetry(ds.telemetry_by_id, ds.item_ids)
+            t4_oom = bool(oom_info and oom_info.get("oom_on_gpu"))
+            if t4_oom:
+                tele["fits_in_16gb_t4"] = False
             row = {
                 "tier": ds.tier_name,
-                "precision": str(precision),
+                "precision": prec_key,
                 "decoder_name": ds.decoder_name or ds.prior_mode,
                 "n_items": len(ds.item_ids),
                 "pearson_delta_mean": sc["pearson_delta_mean"],
@@ -765,15 +834,44 @@ def evaluate_quantization_ablation(
                 "delta_leak_pearson": sc["delta_leak_pearson"],
                 "mean_parsed_genes": mean_genes,
                 "truncation_rate": trunc_rate,
+                "t4_oom": t4_oom,
                 **tele,
             }
-            if str(precision) == reference_precision:
+            if prec_key == reference_precision:
                 ref_by_tier[ds.tier_name] = row
             raw_rows.append(row)
 
+    # Also emit explicit OOM rows for precisions that OOMed on T4 and have no fallback checkpoint yet
+    evaluated_precs = {str(r["precision"]) for r in raw_rows}
+    for prec_key, oom_info in oom_map.items():
+        if prec_key in evaluated_precs or not oom_info.get("oom_on_gpu"):
+            continue
+        raw_rows.append(
+            {
+                "tier": "all_t4_oom",
+                "precision": prec_key,
+                "decoder_name": "",
+                "n_items": 0,
+                "pearson_delta_mean": float("nan"),
+                "top50_dir_match_mean": float("nan"),
+                "mse_delta_mean": float("nan"),
+                "unseen_t_nk_pearson": float("nan"),
+                "leakage_t_nk_pearson": float("nan"),
+                "delta_leak_pearson": float("nan"),
+                "mean_parsed_genes": float("nan"),
+                "truncation_rate": float("nan"),
+                "t4_oom": True,
+                "peak_vram_allocated_gb": float(oom_info.get("peak_vram_allocated_gb", float("nan"))),
+                "peak_vram_reserved_gb": float(oom_info.get("peak_vram_reserved_gb", float("nan"))),
+                "fits_in_16gb_t4": False,
+                "mean_latency_s_per_prompt": float("nan"),
+                "tokens_per_second": float("nan"),
+            }
+        )
+
     for row in raw_rows:
         ref = ref_by_tier.get(str(row["tier"]))
-        if ref is not None:
+        if ref is not None and np.isfinite(float(row["pearson_delta_mean"])):
             row["delta_pearson_vs_bf16"] = float(row["pearson_delta_mean"] - ref["pearson_delta_mean"])
             row["delta_dir50_vs_bf16"] = float(row["top50_dir_match_mean"] - ref["top50_dir_match_mean"])
             row["delta_mse_vs_bf16"] = float(row["mse_delta_mean"] - ref["mse_delta_mean"])
@@ -955,10 +1053,17 @@ def evaluate_gate6_summary(
         sub = [r for r in quantization_rows if str(r["precision"]) == prec]
         allocs = [float(r["peak_vram_allocated_gb"]) for r in sub if np.isfinite(float(r.get("peak_vram_allocated_gb", float("nan"))))]
         resvs = [float(r["peak_vram_reserved_gb"]) for r in sub if np.isfinite(float(r.get("peak_vram_reserved_gb", float("nan"))))]
+        any_t4_oom = any(bool(r.get("t4_oom", False)) for r in sub)
+        fits_val = (
+            False
+            if any_t4_oom
+            else (bool(max(allocs + resvs) <= DEFAULT_T4_VRAM_BUDGET_GB) if (allocs or resvs) else None)
+        )
         t4_vram_summary[prec] = {
             "max_peak_vram_allocated_gb": max(allocs) if allocs else float("nan"),
             "max_peak_vram_reserved_gb": max(resvs) if resvs else float("nan"),
-            "fits_in_16gb_t4": bool(max(allocs + resvs) <= DEFAULT_T4_VRAM_BUDGET_GB) if (allocs or resvs) else None,
+            "t4_oom": any_t4_oom,
+            "fits_in_16gb_t4": fits_val,
             "mean_delta_pearson_vs_bf16": _finite_mean(
                 [float(r.get("delta_pearson_vs_bf16", float("nan"))) for r in sub]
             ),

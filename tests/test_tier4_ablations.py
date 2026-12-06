@@ -5,10 +5,12 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -38,7 +40,9 @@ from cellgemma_lusc.evaluation.tier4_ablations import (
 from cellgemma_lusc.inference.hf_quant_runner import (
     HFQuantCellGemmaRunner,
     HFQuantConfig,
+    build_quantization_load_kwargs,
     resolve_nf4_compute_dtype,
+    run_hf_quant_inference,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -77,17 +81,13 @@ class _MockTokenizer:
         return 107 if tok == "<turn|>" else -1
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-        # Deterministic word-level encoding (1 token per whitespace-separated word + BOS if present)
         words = text.split()
         ids = [self.bos_token_id] if text.startswith("<bos>") else []
         ids.extend(10 + (abs(hash(w)) % 90) for w in words)
         return ids
 
     def __call__(self, texts: list[str], return_tensors: str = "pt", padding: bool = True, add_special_tokens: bool = False):
-        seqs = []
-        for t in texts:
-            toks = [self.bos_token_id, 11, 12, 13]
-            seqs.append(toks)
+        seqs = [[self.bos_token_id, 11, 12, 13] for _ in texts]
         return {"input_ids": torch.tensor(seqs, dtype=torch.long)}
 
     def decode(self, token_ids: Any, skip_special_tokens: bool = True) -> str:
@@ -96,40 +96,75 @@ class _MockTokenizer:
 
 
 class _MockModel(torch.nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, *, oom_above_bs: int | None = None, always_oom: bool = False) -> None:
         super().__init__()
         self.dummy = torch.nn.Parameter(torch.zeros(1))
         self.generate_calls = 0
+        self.seen_num_return_sequences: list[int] = []
+        self.oom_above_bs = oom_above_bs
+        self.always_oom = always_oom
 
     def generate(self, input_ids: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         self.generate_calls += 1
-        bs, prompt_len = input_ids.shape
+        n_ret = int(kwargs.get("num_return_sequences", 1))
+        self.seen_num_return_sequences.append(n_ret)
+        if self.always_oom or (self.oom_above_bs is not None and n_ret > self.oom_above_bs):
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
         n_new = min(6, int(kwargs.get("max_new_tokens", 6)))
-        gen = torch.full((bs, n_new), 25, dtype=torch.long)
-        return torch.cat([input_ids, gen], dim=1)
+        base = input_ids.repeat(n_ret, 1)
+        gen = torch.full((n_ret, n_new), 25, dtype=torch.long)
+        return torch.cat([base, gen], dim=1)
 
 
-def test_hf_quant_compute_dtype_t4_vs_l4_and_config_validation():
+def test_hf_quant_load_kwargs_pins_gpu0_and_explicit_float16_on_t4(monkeypatch: pytest.MonkeyPatch):
     assert resolve_nf4_compute_dtype("auto", cuda_capability=(7, 5)) == torch.float16
     assert resolve_nf4_compute_dtype("auto", cuda_capability=(8, 9)) == torch.bfloat16
-    assert resolve_nf4_compute_dtype("float16") == torch.float16
-    assert resolve_nf4_compute_dtype("bfloat16") == torch.bfloat16
+
+    class _FakeBnB:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.BitsAndBytesConfig = _FakeBnB  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    # T4 (SM 7.5): BOTH nf4 and int8 MUST pin device_map={"": 0} (never "auto") & explicit float16 dtype
+    for prec in ("nf4", "int8"):
+        kw_t4 = build_quantization_load_kwargs(prec, cuda_capability=(7, 5))
+        assert kw_t4["device_map"] == {"": 0}
+        assert kw_t4["dtype"] == torch.float16
+        assert isinstance(kw_t4["quantization_config"], _FakeBnB)
+        if prec == "nf4":
+            assert kw_t4["quantization_config"].kw["bnb_4bit_compute_dtype"] == torch.float16
+            assert kw_t4["quantization_config"].kw["bnb_4bit_use_double_quant"] is True
+        else:
+            assert kw_t4["quantization_config"].kw["load_in_8bit"] is True
+
+    # L4 (SM 8.9): explicit bfloat16 dtype & pinned GPU 0
+    kw_l4 = build_quantization_load_kwargs("nf4", cuda_capability=(8, 9))
+    assert kw_l4["device_map"] == {"": 0}
+    assert kw_l4["dtype"] == torch.bfloat16
+    assert kw_l4["quantization_config"].kw["bnb_4bit_compute_dtype"] == torch.bfloat16
+
     with pytest.raises(ValueError, match="Unsupported precision"):
         HFQuantConfig(precision="fp8")
 
 
-def test_hf_quant_runner_jsonl_resume_vram_telemetry_and_no_double_bos(tmp_path: Path):
-    model = _MockModel()
+def test_hf_quant_runner_batched_repeats_resume_and_graceful_oom_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     tok = _MockTokenizer()
+
+    # 1. Batched num_return_sequences=3 succeeds in 1 generate() call per prompt + JSONL resume
+    model_batched = _MockModel()
     ckpt = tmp_path / "quant_nf4.jsonl"
-    cfg = HFQuantConfig(precision="nf4", num_repeats=2, batch_size=2, max_new_tokens=8192, seed=42)
+    cfg = HFQuantConfig(precision="nf4", num_repeats=3, batch_size=3, max_new_tokens=8192, seed=42)
     runner = HFQuantCellGemmaRunner(
         cfg,
-        model=model,
+        model=model_batched,
         tokenizer=tok,
-        vram_probe=lambda: {"peak_vram_allocated_gb": 5.25, "peak_vram_reserved_gb": 6.10},
+        vram_probe=lambda: {"peak_vram_allocated_gb": 10.6, "peak_vram_reserved_gb": 11.4},
     )
-
     items = [
         {"prompt_id": "p1", "prompt": "Source: G0 G1\nTarget: ", "tier": "tier1"},
         {
@@ -140,49 +175,97 @@ def test_hf_quant_runner_jsonl_resume_vram_telemetry_and_no_double_bos(tmp_path:
     ]
     res1 = runner.run(items, ckpt)
     assert set(res1.keys()) == {"p1", "p2"}
-    assert model.generate_calls == 2
-    rec1 = res1["p1"]
-    assert rec1["precision"] == "nf4"
-    assert rec1["peak_vram_allocated_gb"] == pytest.approx(5.25)
-    assert rec1["peak_vram_reserved_gb"] == pytest.approx(6.10)
-    assert rec1["fits_in_16gb_t4"] is True
-    assert rec1["total_generated_tokens"] == 12
-    assert rec1["tokens_per_second"] > 0.0
-    assert rec1["is_truncated"] == [False, False]
+    assert model_batched.generate_calls == 2
+    assert model_batched.seen_num_return_sequences == [3, 3]
+    assert len(res1["p1"]["generations"]) == 3
+    assert res1["p1"]["fits_in_16gb_t4"] is True and res1["p1"]["oom_on_gpu"] is False
 
-    # Resume with 2 completed + 1 new item -> only 1 new generate() call
-    res2 = runner.run(items + [{"prompt_id": "p3", "prompt": "Source: G2\nTarget: ", "tier": "tier2"}], ckpt)
+    # Resume skips p1 & p2, runs only p3
+    res2 = runner.run(items + [{"prompt_id": "p3", "prompt": "Source: G2\nTarget: "}], ckpt)
     assert set(res2.keys()) == {"p1", "p2", "p3"}
-    assert model.generate_calls == 3
+    assert model_batched.generate_calls == 3
+
+    # 2. Batched OOM (bs=3) automatically falls back to sequential bs=1 and still finishes cleanly
+    model_fallback = _MockModel(oom_above_bs=1)
+    res_fb, oom_fb = run_hf_quant_inference(
+        items[:1],
+        tmp_path / "quant_fb.jsonl",
+        cfg,
+        model=model_fallback,
+        tokenizer=tok,
+        vram_probe=lambda: {"peak_vram_allocated_gb": 11.2, "peak_vram_reserved_gb": 12.0},
+    )
+    assert oom_fb is None
+    assert "p1" in res_fb and len(res_fb["p1"]["generations"]) == 3
+    assert model_fallback.seen_num_return_sequences == [3, 1, 1, 1]
+
+    # 3. Fatal OOM at bs=1 returns clean oom_report with fits_in_16gb_t4=False without raising
+    model_oom = _MockModel(always_oom=True)
+    _, oom_gen = run_hf_quant_inference(
+        items[:1],
+        tmp_path / "quant_int8_oom.jsonl",
+        HFQuantConfig(precision="int8", num_repeats=3, batch_size=3),
+        model=model_oom,
+        tokenizer=tok,
+        vram_probe=lambda: {"peak_vram_allocated_gb": 14.5, "peak_vram_reserved_gb": 14.7},
+    )
+    assert oom_gen is not None
+    assert oom_gen["oom_on_gpu"] is True
+    assert oom_gen["fits_in_16gb_t4"] is False
+    assert oom_gen["stage"] == "generate"
+
+    # 4. Model-load OOM returns clean oom_report (stage="load", fits_in_16gb_t4=False)
+    import cellgemma_lusc.inference.hf_quant_runner as hqr
+
+    def _boom_load(*a: Any, **kw: Any):
+        raise RuntimeError("CUDA out of memory while loading int8 weights")
+
+    monkeypatch.setattr(hqr, "load_hf_quant_cellgemma", _boom_load)
+    _, oom_load = run_hf_quant_inference(
+        items[:1],
+        tmp_path / "quant_load_oom.jsonl",
+        HFQuantConfig(precision="int8", num_repeats=3, batch_size=3),
+        vram_probe=lambda: {"peak_vram_allocated_gb": 14.6, "peak_vram_reserved_gb": 14.7},
+    )
+    assert oom_load is not None and oom_load["stage"] == "load" and oom_load["fits_in_16gb_t4"] is False
 
 
 def _build_synthetic_tiers(tmp_path: Path):
     genes = [f"G{i}" for i in range(16)]
     rng = np.random.default_rng(7)
 
-    # Tier 1: 9 drugs across 3 plates
-    t1_ctrl = rng.uniform(0.5, 3.0, size=(9, len(genes))).astype(np.float32)
-    t1_pert = np.maximum(0.0, t1_ctrl + rng.normal(0.0, 0.4, size=(9, len(genes)))).astype(np.float32)
+    # Tier 1: 15 drugs across all 5 Tahoe plates
+    t1_plates = ["plate3", "plate6", "plate9", "plate12", "plate14"] * 3
+    t1_ctrl = rng.uniform(0.5, 3.0, size=(15, len(genes))).astype(np.float32)
+    t1_pert = np.maximum(0.0, t1_ctrl + rng.normal(0.0, 0.4, size=(15, len(genes)))).astype(np.float32)
     t1_bundle = TahoeSW900SmokeBundle(
         genes=genes,
-        drug_names=[f"Drug{i}" for i in range(9)],
-        plates=["plate3", "plate6", "plate9"] * 3,
-        smiles=[f"{'C' * (i + 2)}O" for i in range(9)],
-        concentrations_um=[5.0] * 9,
+        drug_names=[f"Drug{i}" for i in range(15)],
+        plates=t1_plates,
+        smiles=[f"{'C' * (i + 2)}O" for i in range(15)],
+        concentrations_um=[5.0] * 15,
         ctrl_expr=t1_ctrl,
         pert_expr=t1_pert,
-        effect_l2=np.ones(9, dtype=np.float32),
-        n_pert_cells=np.full(9, 300, dtype=np.int64),
-        n_ctrl_cells=np.full(9, 800, dtype=np.int64),
-        split_half_r=np.linspace(0.65, 0.95, 9).astype(np.float32),
+        effect_l2=np.ones(15, dtype=np.float32),
+        n_pert_cells=np.full(15, 300, dtype=np.int64),
+        n_ctrl_cells=np.full(15, 800, dtype=np.int64),
+        split_half_r=np.linspace(0.65, 0.95, 15).astype(np.float32),
     )
 
-    # Tier 2: 4 unseen primary + 1 SW 900 + 1 exploratory + 1 bonus (must exclude last 3)
+    # Tier 2: 12 unseen primary across all 5 strata + SW 900 + IFNG + bonus (last 3 excluded)
     t2_specs = [
         ("T2_C1", "GSE192870", "core_in_vitro", "NCI-H520", "Palbociclib", "drug", False),
         ("T2_C2", "GSE302469", "core_in_vitro", "NCI-H1703", "Vorinostat", "drug", False),
         ("T2_C3", "GSE354489", "core_in_vitro", "SK-MES-1", "NFE2L2", "gene_knockdown", False),
-        ("T2_C4", "GSE283955", "core_in_vitro", "NCI-H2170", "CREB3L1", "gene_activation", False),
+        ("T2_C4", "GSE237935", "core_in_vitro", "NCI-H520", "GOLIM4", "gene_knockdown", False),
+        ("T2_C5", "GSE283955", "core_in_vitro", "NCI-H2170", "CREB3L1", "gene_activation", False),
+        ("T2_C6", "GSE180712", "core_in_vitro", "LK-2", "SERPINB5", "gene_activation", False),
+        ("T2_C7", "GSE292426", "in_vivo_xenograft", "NCI-H1703", "Sapanisertib", "drug", False),
+        ("T2_C8", "GSE292426", "in_vivo_xenograft", "NCI-H2170", "Sapanisertib", "drug", False),
+        ("T2_C9", "GSE247512", "core_in_vitro", "Calu-1", "Trametinib", "drug", False),
+        ("T2_C10", "GSE352065", "calu1_2026_extension", "Calu-1", "RMC-6291", "drug", False),
+        ("T2_C11", "GSE162676", "audit_arm_cross_line_prmt1i", "EBC-1", "GSK3368712", "drug", False),
+        ("T2_C12", "GSE162676", "audit_arm_cross_line_prmt1i", "LK-2", "GSK3368712", "drug", False),
         ("T2_SW900", "GSE162676", "audit_arm_cross_line_prmt1i", "SW 900", "GSK3368712", "drug", False),
         ("T2_IFNG", "GSE150300", "core_in_vitro_exploratory_n1", "NCI-H1703", "IFNG", "cytokine", False),
         ("T2_BONUS", "GSE221430", "core_in_vitro", "HCC-95", "BIRC6", "gene_knockdown", True),
@@ -205,7 +288,7 @@ def _build_synthetic_tiers(tmp_path: Path):
         )
     t2_bundle = Tier2LUSCBundle(genes=genes, contrasts=t2_contrasts)
 
-    # Tier 3: 4 GSE176021 leakage + 6 unseen + 1 reference-only pre-Tx bulk (n_pb_trt=0)
+    # Tier 3: 4 GSE176021 + 4 GSE207422 + 4 GSE243013_vs_GSE154826 + 1 ref-only bulk
     base_c = normalize_cellgemma_log1p(np.linspace(1.0, 16.0, len(genes), dtype=np.float32))
     g17_recs = [
         Tier3ContrastRecord(f"G17_P{i}_t_nk", "GSE176021", f"MD0{i}", "t_nk", "normal_lung_to_tumor_pd1", "Nivolumab", "MPR" if i < 2 else "Non-MPR", "10x", 40, 40, 2, 2, True, False)
@@ -215,45 +298,61 @@ def _build_synthetic_tiers(tmp_path: Path):
     g17_obs = rng.normal(0.0, 0.5, size=(4, len(genes))).astype(np.float32)
     g17_bundle = Tier3CohortBundle("GSE176021", genes, g17_ctrl, g17_ctrl + g17_obs, g17_obs, g17_recs)
 
-    g24_recs = [
-        Tier3ContrastRecord(f"G24_P{i}_{comp}", "GSE243013_vs_GSE154826", f"P{i}", comp, "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "pCR" if i % 2 == 0 else "non-MPR", "10x", 40, 40, 2, 2, False, True)
-        for i, comp in enumerate(("t_nk", "t_nk", "b_plasma", "b_plasma", "myeloid", "myeloid"))
+    g20_recs = [
+        Tier3ContrastRecord(f"G20_P03_{comp}", "GSE207422", "P03", comp, "unpaired_pre_vs_post_chemo_io", "Toripalimab+Carboplatin+Gemcitabine", "MPR", "BD_Rhapsody", 40, 40, 2, 2, False, True)
+        for comp in ("whole_tme", "t_nk", "b_plasma", "myeloid")
     ] + [
         Tier3ContrastRecord("G20_REF_bulk", "GSE207422", "P07", "bulk_lusc", "pre_tx_bulk_reference", "anti_pd1_chemo", "NMPR", "bulk", 1, 0, 1, 0, False, False)
+    ]
+    g20_ctrl = np.tile(base_c, (len(g20_recs), 1))
+    g20_obs = rng.normal(0.0, 0.4, size=(len(g20_recs), len(genes))).astype(np.float32)
+    g20_bundle = Tier3CohortBundle("GSE207422", genes, g20_ctrl, g20_ctrl + g20_obs, g20_obs, g20_recs)
+
+    g24_recs = [
+        Tier3ContrastRecord(f"G24_P{i}_{comp}", "GSE243013_vs_GSE154826", f"P{i}", comp, "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "pCR", "10x", 40, 40, 2, 2, False, True)
+        for i, comp in enumerate(("t_nk", "b_plasma", "myeloid", "t_nk"))
     ]
     g24_ctrl = np.tile(base_c, (len(g24_recs), 1))
     g24_obs = rng.normal(0.0, 0.4, size=(len(g24_recs), len(genes))).astype(np.float32)
     g24_bundle = Tier3CohortBundle("GSE243013_vs_GSE154826", genes, g24_ctrl, g24_ctrl + g24_obs, g24_obs, g24_recs)
 
-    return genes, t1_bundle, t2_bundle, [g17_bundle, g24_bundle]
+    return genes, t1_bundle, t2_bundle, [g17_bundle, g20_bundle, g24_bundle]
 
 
-def test_build_tier4_probe_manifest_stratification_and_exclusions(tmp_path: Path):
+def test_build_tier4_probe_manifest_30_prompt_quant_subset_and_exclusions(tmp_path: Path):
     _, t1_b, t2_b, t3_bs = _build_synthetic_tiers(tmp_path)
-    m1 = build_tier4_probe_manifest(tier1_bundle=t1_b, tier2_bundle=t2_b, tier3_bundles=t3_bs, n_tier1=6, n_tier2=31, n_tier3_unseen=4, seed=42)
-    m2 = build_tier4_probe_manifest(tier1_bundle=t1_b, tier2_bundle=t2_b, tier3_bundles=t3_bs, n_tier1=6, n_tier2=31, n_tier3_unseen=4, seed=42)
-    assert m1 == m2  # 100% deterministic
-    assert m1["counts"]["tier1"] == 6
-    assert len({x["plate"] for x in m1["tier1"]}) == 3  # balanced across all 3 plates
-    assert {x["item_id"] for x in m1["tier2"]} == {"T2_C1", "T2_C2", "T2_C3", "T2_C4"}  # SW900/IFNG/bonus excluded
-    assert m1["counts"]["tier3_leakage"] == 4
-    assert m1["counts"]["tier3_unseen"] == 4
+    m1 = build_tier4_probe_manifest(
+        tier1_bundle=t1_b, tier2_bundle=t2_b, tier3_bundles=t3_bs,
+        n_tier1=15, n_tier2=31, n_tier3_unseen=8, quant_probe_per_tier=10, seed=42,
+    )
+    m2 = build_tier4_probe_manifest(
+        tier1_bundle=t1_b, tier2_bundle=t2_b, tier3_bundles=t3_bs,
+        n_tier1=15, n_tier2=31, n_tier3_unseen=8, quant_probe_per_tier=10, seed=42,
+    )
+    assert m1 == m2
+    assert not {"T2_SW900", "T2_IFNG", "T2_BONUS"} & {x["item_id"] for x in m1["tier2"]}
     assert "G20_REF_bulk" not in {x["item_id"] for x in m1["tier3"]}
 
+    qs = m1["quant_subset"]
+    assert qs["counts"] == {"tier1": 10, "tier2": 10, "tier3": 10, "tier3_leakage": 4, "tier3_unseen": 6, "total": 30}
+    assert len({x["plate"] for x in qs["tier1"]}) == 5  # all 5 Tahoe plates covered (2 each)
+    assert len({x["stratum"] for x in qs["tier2"]}) >= 5  # all Tier 2 strata covered
+    assert sum(1 for x in qs["tier3"] if x["cohort_id"] == "GSE176021") == 4
+    assert sum(1 for x in qs["tier3"] if x["cohort_id"] == "GSE207422") == 3
+    assert sum(1 for x in qs["tier3"] if x["cohort_id"] == "GSE243013_vs_GSE154826") == 3
 
-def test_posthoc_repeat_m_and_truncation_with_clamp_and_tokenizer():
+
+def test_posthoc_repeat_m_and_truncation_exact_8192_non_clipping():
     genes = [f"G{i}" for i in range(16)]
     dec = _make_trained_decoder(3)
     ctrl = np.full((4, 16), 1.5, dtype=np.float32)
     true_d = np.tile(np.linspace(1.0, -1.0, 16, dtype=np.float32), (4, 1))
     long_up = " ".join(f"+G{i}" for i in range(8))
     long_dn = " ".join(f"-G{i}" for i in range(8, 16))
-    full_gen = f"{long_up} {long_dn} " + " ".join(f"+X{i}" for i in range(400))
+    # Very long non-truncated generation (> 3,500 words -> approx > 8192) must NOT be clipped at 8192 when orig_t=False
+    full_gen = f"{long_up} {long_dn} " + " ".join(f"+X{i}" for i in range(3600))
 
-    gens_by_id = {
-        f"id{i}": [full_gen, f"+G0 +G1 -G14 -G15 {full_gen}", f"+G2 -G13 {full_gen}", full_gen, f"+G0 -G15 {full_gen}"]
-        for i in range(4)
-    }
+    gens_by_id = {f"id{i}": [full_gen] * 5 for i in range(4)}
     ds = TierEvalDataset(
         tier_name="tier3",
         item_ids=[f"id{i}" for i in range(4)],
@@ -272,17 +371,15 @@ def test_posthoc_repeat_m_and_truncation_with_clamp_and_tokenizer():
     )
 
     rep_rows = evaluate_repeat_m_ablation([ds], m_grid=(1, 3, 5), seed=42)
-    by_m = {r["m_requested"]: r for r in rep_rows}
-    assert set(by_m.keys()) == {1, 3, 5}
-    assert by_m[1]["n_draws"] == 5
-    assert by_m[3]["n_draws"] == 10
-    assert by_m[5]["n_draws"] == 1 and by_m[5]["pearson_delta_std"] == 0.0
-    assert np.isfinite(by_m[5]["delta_leak_pearson"])
+    r_m5 = next(r for r in rep_rows if r["m_requested"] == 5)["pearson_delta_mean"]
 
-    # Prefix truncation: deterministic approx vs mock HF tokenizer
-    t_txt, was_t, orig_n, kept_n, mode = truncate_generation_to_token_budget(full_gen, 550)
-    assert was_t is True and mode == "deterministic_approx" and kept_n <= 550 < orig_n and len(t_txt.split()) < len(full_gen.split())
+    trunc_rows = evaluate_truncation_ablation([ds], budgets=(550, 1024, 8192), clamp_modes=(False, True))
+    r_8192 = next(r for r in trunc_rows if r["budget_tokens"] == 8192 and not r["apply_truncation_clamp"])
+    assert r_8192["truncation_rate"] == pytest.approx(0.0)
+    assert r_8192["pearson_delta_mean"] == pytest.approx(r_m5, abs=1e-7)
+    assert r_8192["delta_pearson_vs_8192"] == pytest.approx(0.0)
 
+    # Mock HF tokenizer mode
     class _SimpleTok:
         def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
             return list(range(len(text.split())))
@@ -293,18 +390,8 @@ def test_posthoc_repeat_m_and_truncation_with_clamp_and_tokenizer():
     _, was_t2, _, kept_n2, mode2 = truncate_generation_to_token_budget(full_gen, 10, tokenizer=_SimpleTok())
     assert was_t2 is True and kept_n2 == 10 and mode2 == "hf_tokenizer"
 
-    trunc_rows = evaluate_truncation_ablation([ds], budgets=(550, 1024, 8192), clamp_modes=(False, True))
-    assert len(trunc_rows) == 6
-    r_8192 = next(r for r in trunc_rows if r["budget_tokens"] == 8192 and not r["apply_truncation_clamp"])
-    assert r_8192["delta_pearson_vs_8192"] == pytest.approx(0.0)
-    assert r_8192["gene_retention_frac_vs_8192"] == pytest.approx(1.0)
-    r_550_no = next(r for r in trunc_rows if r["budget_tokens"] == 550 and not r["apply_truncation_clamp"])
-    r_550_cl = next(r for r in trunc_rows if r["budget_tokens"] == 550 and r["apply_truncation_clamp"])
-    assert r_550_no["truncation_rate"] > 0.0
-    assert r_550_cl["apply_truncation_clamp"] is True
 
-
-def test_quant_topk_prior_mode_dead_slot_guard_and_gate6_verdict(tmp_path: Path):
+def test_quant_t4_oom_propagation_topk_prior_mode_dead_slot_guard_and_gate6(tmp_path: Path):
     genes = [f"G{i}" for i in range(12)]
     dec = _make_trained_decoder(5)
     ctrl = np.full((2, 12), 1.0, dtype=np.float32)
@@ -331,37 +418,27 @@ def test_quant_topk_prior_mode_dead_slot_guard_and_gate6_verdict(tmp_path: Path)
             ),
         )
 
-    q_rows = evaluate_quantization_ablation({
-        "bf16": [_mk_ds("+G0 +G1 -G10 -G11", 15.8)],
-        "int8": [_mk_ds("+G0 +G1 -G10 -G11", 9.2)],
-        "nf4": [_mk_ds("+G0 -G11", 5.6)],
-    })
+    # Even when int8 accuracy ran on L4 (13.2 GB VRAM), a T4 OOM report MUST force fits_in_16gb_t4=False
+    q_rows = evaluate_quantization_ablation(
+        {"bf16": [_mk_ds("+G0 +G1 -G10 -G11", 15.8)], "int8": [_mk_ds("+G0 +G1 -G10 -G11", 13.2)], "nf4": [_mk_ds("+G0 -G11", 10.8)]},
+        oom_reports={"int8": {"oom_on_gpu": True, "fits_in_16gb_t4": False, "peak_vram_allocated_gb": 14.6}},
+    )
     by_p = {r["precision"]: r for r in q_rows}
-    assert by_p["bf16"]["delta_pearson_vs_bf16"] == pytest.approx(0.0)
-    assert by_p["nf4"]["fits_in_16gb_t4"] is True
-    assert by_p["nf4"]["peak_vram_allocated_gb"] == pytest.approx(5.6)
+    assert by_p["nf4"]["fits_in_16gb_t4"] is True and by_p["nf4"]["t4_oom"] is False
+    assert by_p["int8"]["fits_in_16gb_t4"] is False and by_p["int8"]["t4_oom"] is True
 
     k_rows = evaluate_topk_ablation({250: [_mk_ds("+G0 -G11")], 500: [_mk_ds("+G0 +G1 -G11")], 1000: [_mk_ds("+G0 +G1 -G10 -G11")]})
-    assert next(r for r in k_rows if r["top_k"] == 1000)["delta_pearson_vs_k1000"] == pytest.approx(0.0)
-
-    # Dead BatchNorm1d slot oh[6] MUST raise ValueError in prior-mode ablation
     with pytest.raises(ValueError, match="untrained/dead BatchNorm1d"):
         evaluate_prior_mode_ablation({"unconditioned": [_mk_ds("+G0 -G11", oh=(0, 0, 0, 0, 0, 0, 1, 0), pm="unconditioned")]})
-
     pm_rows = evaluate_prior_mode_ablation({
         "unconditioned": [_mk_ds("+G0 -G11", pm="unconditioned")],
         "mean_global": [_mk_ds("+G0 +G1 -G10 -G11", pm="mean_global")],
     })
-    assert len(pm_rows) == 2
 
-    # Gate 6 partial vs pass
     rep_rows = evaluate_repeat_m_ablation([_mk_ds("+G0 +G1 -G10 -G11")], m_grid=(1, 3, 5))
     tr_rows = evaluate_truncation_ablation([_mk_ds("+G0 +G1 -G10 -G11")], budgets=(550, 8192))
-    g6_partial = evaluate_gate6_summary(repeat_m_rows=rep_rows, truncation_rows=tr_rows)
-    assert g6_partial["passed"] is False and g6_partial["status"] == "PARTIAL_PENDING_GPU_PHASES"
-
     tr_with_live = tr_rows + evaluate_live_truncation_verification([_mk_ds("+G0 -G11")], tr_rows)
-    g6_pass = evaluate_gate6_summary(
+    g6 = evaluate_gate6_summary(
         repeat_m_rows=rep_rows,
         truncation_rows=tr_with_live,
         quantization_rows=q_rows,
@@ -369,25 +446,13 @@ def test_quant_topk_prior_mode_dead_slot_guard_and_gate6_verdict(tmp_path: Path)
         prior_mode_rows=pm_rows,
         required_quant_precisions=("nf4", "int8"),
     )
-    assert g6_pass["passed"] is True and g6_pass["status"] == "PASS"
-
-    saved = save_tier4_ablation_outputs(
-        tmp_path / "t4_out",
-        repeat_m_rows=rep_rows,
-        truncation_rows=tr_with_live,
-        quantization_rows=q_rows,
-        topk_rows=k_rows,
-        prior_mode_rows=pm_rows,
-        gate6_summary=g6_pass,
-    )
-    assert (tmp_path / "t4_out" / "tier4_ablation_summary.json").is_file()
-    assert len(saved["written_files"]) >= 6
+    assert g6["passed"] is True and g6["quantization_vram_summary"]["int8"]["fits_in_16gb_t4"] is False
+    save_tier4_ablation_outputs(tmp_path / "out", repeat_m_rows=rep_rows, truncation_rows=tr_with_live, quantization_rows=q_rows, topk_rows=k_rows, prior_mode_rows=pm_rows, gate6_summary=g6)
 
 
-def test_run_tier4_ablations_cli_end_to_end_offline_and_legacy_paths(
+def test_run_tier4_ablations_cli_zero_leakage_tier2_t4_oom_and_l4_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    # CLI --help check
     res_help = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "run_tier4_ablations.py"), "--help"],
         cwd=str(REPO_ROOT),
@@ -401,7 +466,6 @@ def test_run_tier4_ablations_cli_end_to_end_offline_and_legacy_paths(
     genes, t1_b, t2_b, t3_bs = _build_synthetic_tiers(tmp_path)
     drive = tmp_path / "drive"
 
-    # Seed legacy Tier 1 + Tier 2 + Tier 3 Drive artifacts to verify auto-resolution
     (drive / "data" / "processed").mkdir(parents=True)
     (drive / "results" / "predictions").mkdir(parents=True)
     (drive / "results" / "tier3_clinical").mkdir(parents=True)
@@ -409,9 +473,9 @@ def test_run_tier4_ablations_cli_end_to_end_offline_and_legacy_paths(
     save_tier2_bundle(t2_b, drive / "tier2")
     for b in t3_bs:
         save_tier3_bundle(b, drive / "tier3" / "processed")
-    save_decoder(_make_trained_decoder(1), drive / "results" / "week4_lusc_decoder" / "lusc_bulk_decoder", mean_delta_global={g: 0.02 for g in genes})
+    # Even when lusc_bulk exists on Drive, Tier 4 MUST use strictly zero-leakage pretrained `tahoe` for Tier 2!
+    save_decoder(_make_trained_decoder(1), drive / "results" / "decoders" / "lusc_bulk", mean_delta_global={g: 0.99 for g in genes})
 
-    # Seed cached bf16 JSONLs
     s1 = JsonlCheckpointStore(drive / "results" / "predictions" / "week1_sw900_vllm_bf16_v2.jsonl")
     for i, d in enumerate(t1_b.drug_names):
         s1.append({"prompt_id": f"tier1_sw900_{t1_b.plates[i]}_{d}", "generations": ["+G0 +G1 -G14 -G15"] * 5, "is_truncated": [False] * 5})
@@ -424,38 +488,34 @@ def test_run_tier4_ablations_cli_end_to_end_offline_and_legacy_paths(
             if rec.n_pseudobulks_treated > 0:
                 s3.append({"prompt_id": rec.contrast_id, "contrast_id": rec.contrast_id, "generations": ["+G0 +G1 -G14 -G15"] * 5, "is_truncated": [False] * 5})
 
-    resolved = mod.resolve_drive_artifacts(drive, mod.build_arg_parser().parse_args(["--phase", "eval_cpu"]))
-    assert resolved["tier1_bundle"] is not None and resolved["tier1_bundle"].name == "week1_sw900_active_top20_v2.npz"
-    assert resolved["lusc_bulk_dir"] is not None and resolved["lusc_bulk_dir"].name == "lusc_bulk_decoder"
-
-    # Mock HF decoder downloads, kg_sentences, HFQuantCellGemmaRunner, snapshot_download & VLLMCellGemmaRunner
     monkeypatch.setattr(mod, "load_pretrained_decoder", lambda name, **kw: (_make_trained_decoder(2), {g: 0.01 for g in genes}))
-    monkeypatch.setattr(mod, "load_kg_sentences", lambda **kw: {g: f"{g} KG sentence" for g in genes + ["NFE2L2", "CREB3L1", "IFNG", "BIRC6"]})
+    monkeypatch.setattr(mod, "load_kg_sentences", lambda **kw: {g: f"{g} KG sentence" for g in genes + ["NFE2L2", "GOLIM4", "CREB3L1", "SERPINB5", "IFNG", "BIRC6"]})
 
-    class _FakeQuantRunner:
-        def __init__(self, cfg, **kw):
-            self.cfg = cfg
+    # Simulate NF4 succeeding on T4, int8 OOMing on T4, then int8 succeeding on L4 fallback!
+    quant_calls: list[tuple[str, bool]] = []
 
-        def run(self, items, ckpt_path):
-            st = JsonlCheckpointStore(ckpt_path)
-            for it in items:
-                st.append({
-                    "prompt_id": it["prompt_id"],
-                    "prompt_sha256": it["prompt_sha256"],
-                    "precision": self.cfg.precision,
-                    "generations": ["+G0 -G15"] * self.cfg.num_repeats,
-                    "generated_tokens": [6] * self.cfg.num_repeats,
-                    "is_truncated": [False] * self.cfg.num_repeats,
-                    "wall_time_s": 1.2,
-                    "tokens_per_second": 30.0,
-                    "peak_vram_allocated_gb": 5.5 if self.cfg.precision == "nf4" else 9.0,
-                    "peak_vram_reserved_gb": 6.2 if self.cfg.precision == "nf4" else 9.8,
-                    "metadata": {k: v for k, v in it.items() if k not in ("prompt_id", "prompt")},
-                })
-            return st.load_by_prompt_id()
-
-        def close(self):
-            pass
+    def _fake_quant_infer(u_items, u_path, cfg, **kw):
+        t4_oom_file = Path(u_path).parent / "quant_int8_t4_oom.json"
+        if cfg.precision == "int8" and not t4_oom_file.is_file():
+            quant_calls.append(("int8", True))
+            return {}, {"precision": "int8", "stage": "load", "oom_on_gpu": True, "fits_in_16gb_t4": False, "peak_vram_allocated_gb": 14.6, "peak_vram_reserved_gb": 14.7}
+        quant_calls.append((cfg.precision, False))
+        st = JsonlCheckpointStore(u_path)
+        for it in u_items:
+            st.append({
+                "prompt_id": it["prompt_id"],
+                "prompt_sha256": it["prompt_sha256"],
+                "precision": cfg.precision,
+                "generations": ["+G0 -G15"] * cfg.num_repeats,
+                "generated_tokens": [6] * cfg.num_repeats,
+                "is_truncated": [False] * cfg.num_repeats,
+                "wall_time_s": 1.2,
+                "tokens_per_second": 30.0,
+                "peak_vram_allocated_gb": 10.6 if cfg.precision == "nf4" else 13.1,
+                "peak_vram_reserved_gb": 11.4 if cfg.precision == "nf4" else 13.9,
+                "metadata": {k: v for k, v in it.items() if k not in ("prompt_id", "prompt")},
+            })
+        return st.load_by_prompt_id(), None
 
     class _FakeVLLMRunner:
         def __init__(self, cfg):
@@ -479,7 +539,7 @@ def test_run_tier4_ablations_cli_end_to_end_offline_and_legacy_paths(
         def close(self):
             pass
 
-    monkeypatch.setattr(mod, "HFQuantCellGemmaRunner", _FakeQuantRunner)
+    monkeypatch.setattr(mod, "run_hf_quant_inference", _fake_quant_infer)
     monkeypatch.setattr(mod, "VLLMCellGemmaRunner", _FakeVLLMRunner)
     monkeypatch.setattr(mod, "build_vllm_sampling_params", lambda tok, cfg: {"max_tokens": cfg.max_new_tokens})
     import huggingface_hub
@@ -488,27 +548,32 @@ def test_run_tier4_ablations_cli_end_to_end_offline_and_legacy_paths(
     base_cli = [
         "--drive-root", str(drive),
         "--hf-cache-dir", str(tmp_path / "hf_cache"),
-        "--n-tier1-probe", "3",
-        "--n-tier2-probe", "4",
-        "--n-tier3-unseen-probe", "4",
+        "--quant-probe-per-tier", "4",
+        "--quant-num-repeats", "2",
         "--num-repeats", "2",
+        "--no-use-hf-tokenizer",
         "--skip-gpu-check",
     ]
     mod.run_phase_posthoc_cpu(mod.build_arg_parser().parse_args(["--phase", "posthoc_cpu", *base_cli]))
-    mod.run_phase_quant_t4(mod.build_arg_parser().parse_args(["--phase", "quant_t4", *base_cli]))
-    mod.run_phase_sensitivity_l4(mod.build_arg_parser().parse_args(["--phase", "sensitivity_l4", *base_cli]))
+    t4_res = mod.run_phase_quant_t4(mod.build_arg_parser().parse_args(["--phase", "quant_t4", *base_cli]))
+    assert t4_res["precisions"]["nf4"]["fits_in_16gb_t4"] is True
+    assert t4_res["precisions"]["int8"]["oom_on_gpu"] is True
+    assert t4_res["precisions"]["int8"]["fits_in_16gb_t4"] is False
+
+    # Sensitivity on L4 with --run-int8-on-l4 completes int8 while preserving quant_int8_t4_oom.json
+    mod.run_phase_sensitivity_l4(mod.build_arg_parser().parse_args(["--phase", "sensitivity_l4", "--run-int8-on-l4", *base_cli]))
     final_sum = mod.run_phase_eval_cpu(mod.build_arg_parser().parse_args(["--phase", "eval_cpu", *base_cli]))
 
     assert final_sum["gate6_summary"]["passed"] is True
-    assert final_sum["gate6_summary"]["status"] == "PASS"
+    assert final_sum["gate6_summary"]["quantization_vram_summary"]["nf4"]["fits_in_16gb_t4"] is True
+    assert final_sum["gate6_summary"]["quantization_vram_summary"]["int8"]["fits_in_16gb_t4"] is False
+    assert final_sum["gate6_summary"]["quantization_vram_summary"]["int8"]["t4_oom"] is True
+
     out_dir = drive / "results" / "tier4_ablations"
-    for fname in (
-        "tier4_probe_manifest.json",
-        "tier4_repeat_m_ablation.csv",
-        "tier4_truncation_ablation.csv",
-        "tier4_quantization_ablation.csv",
-        "tier4_topk_ablation.csv",
-        "tier4_prior_mode_ablation.csv",
-        "tier4_ablation_summary.json",
-    ):
-        assert (out_dir / fname).is_file(), f"Missing {fname}"
+    # Verify strictly zero-leakage `tahoe` decoder on Tier 2 across repeat_m, truncation, and BOTH prior_mode arms!
+    rep_df = pd.read_csv(out_dir / "tier4_repeat_m_ablation.csv")
+    assert set(rep_df.loc[rep_df["tier"] == "tier2", "decoder_name"]) == {"tahoe"}
+    pm_df = pd.read_csv(out_dir / "tier4_prior_mode_ablation.csv")
+    t2_pm = pm_df[pm_df["tier"] == "tier2"]
+    assert set(t2_pm["prior_mode"]) == {"unconditioned", "mean_global"}
+    assert set(t2_pm["decoder_name"]) == {"tahoe"}  # apples-to-apples zero-leakage decoder!

@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Tier 4 (Gate 6) split-phase CLI runner: post-hoc CPU, T4 quantization, L4 sensitivity & eval.
+"""Tier 4 (Gate 6) split-phase CLI runner: post-hoc CPU, T4/L4 quantization, L4 sensitivity & eval.
 
 Phases (`--phase`):
 - `posthoc_cpu`    (Colab CPU High-RAM, 0 GPU CUs): Builds stratified cross-tier probe manifest
-                   + deduplicated probe prompts, and runs full post-hoc M in {1,3,5} and
-                   max_new_tokens in {550..8192} (+/-550 clamp) ablations on cached Tiers 1-3.
-- `quant_t4`       (Colab T4 16 GB GPU): Runs resumable HF `nf4` / `int8` quantization probes
-                   with peak VRAM (GB), wall-clock latency, and throughput telemetry.
-- `sensitivity_l4` (Colab L4 24 GB GPU, bf16 vLLM): Runs `top_k in {250, 500}`, `prior_mode`
-                   (`unconditioned` vs `mean_global`), and live `max_new_tokens=550` verification.
+                   (including compact 30-prompt `quant_subset`), deduplicated probe prompts, and
+                   runs full post-hoc M in {1,3,5} and max_new_tokens in {550..8192} (+/-550 clamp)
+                   ablations over ALL cached Tiers 1-3 using strictly zero-leakage pretrained decoders
+                   (`tahoe` for Tier 1 & Tier 2; `tisch` oh[0] for Tier 3) and the real Gemma 4 tokenizer.
+- `quant_t4`       (Colab T4 16 GB GPU): Runs resumable HF `nf4` / `int8` probes on the compact
+                   30-prompt `quant_subset` (M=3, batched num_return_sequences=3, pinned device_map={"": 0},
+                   explicit float16 on T4 SM < 8.0), logging peak VRAM, latency, tok/s, and honest T4 OOM.
+- `quant_l4`       (Colab L4 24 GB GPU): Optional L4 fallback for `int8` accuracy/VRAM measurement
+                   when `int8` OOMs on 16 GB T4 (preserves `quant_int8_t4_oom.json` -> `fits_in_16gb_t4=False`).
+- `sensitivity_l4` (Colab L4 24 GB GPU, bf16 vLLM): Reuses one loaded vLLM engine for `top_k in {250, 500}`,
+                   `prior_mode` (`unconditioned` vs `mean_global`), live `max_new_tokens=550`, and optional
+                   `--run-int8-on-l4` after vLLM closes.
 - `eval_cpu`       (Colab CPU High-RAM, 0 GPU CUs): Aggregates all available phases into CSVs +
                    `tier4_ablation_summary.json` with explicit Gate 6 verdict.
-- `all`            : Runs all phases sequentially.
+- `all`            : Runs posthoc_cpu -> quant_t4 -> sensitivity_l4 -> eval_cpu sequentially.
 """
 
 from __future__ import annotations
@@ -61,9 +67,6 @@ from cellgemma_lusc.decoder.expression_decoder import (  # noqa: E402
     validate_decoder_task_one_hot,
 )
 from cellgemma_lusc.decoder.lusc_bulk_decoder import atomic_write_json  # noqa: E402
-from cellgemma_lusc.evaluation.tier3_clinical_eval import (  # noqa: E402
-    load_optional_lusc_bulk_decoder,
-)
 from cellgemma_lusc.evaluation.tier4_ablations import (  # noqa: E402
     DEFAULT_QUANT_PRECISIONS,
     DEFAULT_REPEAT_M_GRID,
@@ -84,8 +87,8 @@ from cellgemma_lusc.evaluation.tier4_ablations import (  # noqa: E402
 )
 from cellgemma_lusc.inference.hf_quant_runner import (  # noqa: E402
     DEFAULT_MODEL_ID,
-    HFQuantCellGemmaRunner,
     HFQuantConfig,
+    run_hf_quant_inference,
 )
 from cellgemma_lusc.inference.vllm_runner import (  # noqa: E402
     VLLMCellGemmaRunner,
@@ -152,7 +155,7 @@ def _first_existing(candidates: Sequence[Path]) -> Path | None:
 
 
 def resolve_drive_artifacts(drive_root: Path, args: argparse.Namespace) -> dict[str, Path | None]:
-    """Auto-resolve existing Tiers 1-3 bundles, checkpoints, and decoders on Google Drive."""
+    """Auto-resolve existing Tiers 1-3 bundles and cached checkpoints on Google Drive."""
     proc = drive_root / "data" / "processed"
     preds = drive_root / "results" / "predictions"
 
@@ -262,26 +265,17 @@ def _load_tier3_bundles_from_dir(tier3_dir: Path | None) -> list[Any]:
     return bundles
 
 
-def _load_decoder_bundle(
+def _load_pretrained_cpu(
     name: str,
     *,
     model_id: str,
     hf_cache_dir: Path,
     hf_token: str | None,
-    lusc_bulk_dir: Path | None = None,
-) -> tuple[ExpressionDecoder, dict[str, float], str]:
-    if name == "lusc_bulk" and lusc_bulk_dir is not None:
-        dec = load_optional_lusc_bulk_decoder(lusc_bulk_dir, device="cpu")
-        if dec is not None:
-            base = lusc_bulk_dir if lusc_bulk_dir.is_dir() else lusc_bulk_dir.parent
-            md_p = base / "mean_delta_global.json"
-            md = json.loads(md_p.read_text(encoding="utf-8")) if md_p.is_file() else {}
-            return dec, {str(k).upper(): float(v) for k, v in md.items()}, "lusc_bulk"
-    target = "tahoe" if name == "lusc_bulk" else name
+) -> tuple[ExpressionDecoder, dict[str, float]]:
     dec, md = load_pretrained_decoder(
-        target, model_id=model_id, cache_dir=str(hf_cache_dir), hf_token=hf_token
+        name, model_id=model_id, cache_dir=str(hf_cache_dir), hf_token=hf_token
     )
-    return dec.to("cpu").eval(), md, target
+    return dec.to("cpu").eval(), md
 
 
 def _align_mean_vec(genes: Sequence[str], mean_deltas: Mapping[str, float]) -> np.ndarray:
@@ -347,8 +341,9 @@ def _build_tier2_eval_dataset(
     *,
     subset_ids: set[str] | None = None,
     prior_mode: str = "mean_global",
-    decoder_name: str = "lusc_bulk",
+    decoder_name: str = "tahoe",
 ) -> TierEvalDataset | None:
+    """Build strictly zero-leakage Tier 2 eval dataset using pretrained `tahoe` (never in-sample `lusc_bulk`)."""
     gens_idx, trunc_idx, tele_idx = _load_generations_index(ckpt_path)
     mean_vec = _align_mean_vec(bundle.genes, mean_deltas)
     is_uncond = prior_mode in ("unconditioned", "no_prior")
@@ -422,9 +417,12 @@ def _build_tier3_eval_dataset(
 
     gene_to_union: dict[str, int] = {}
     col_maps: list[tuple[np.ndarray, np.ndarray]] = []
+    bundle_gene_sets: list[set[str]] = []
     for b in bundles:
-        dst = [gene_to_union.setdefault(str(g).strip().upper(), len(gene_to_union)) for g in b.gene_names]
-        col_maps.append((np.arange(len(b.gene_names), dtype=np.int64), np.asarray(dst, dtype=np.int64)))
+        upper_g = [str(g).strip().upper() for g in b.gene_names]
+        bundle_gene_sets.append(set(upper_g))
+        dst = [gene_to_union.setdefault(g, len(gene_to_union)) for g in upper_g]
+        col_maps.append((np.arange(len(upper_g), dtype=np.int64), np.asarray(dst, dtype=np.int64)))
 
     union_genes = list(gene_to_union.keys())
     n_union = len(union_genes)
@@ -433,10 +431,11 @@ def _build_tier3_eval_dataset(
     mean_vec_union = _align_mean_vec(union_genes, mean_deltas)
 
     item_ids, ctrl_rows, base_rows, true_rows, comps, leaks = [], [], [], [], [], []
-    gens_map, trunc_map, tele_map = {}, {}, {}
+    gens_map, trunc_map, tele_map, valid_genes_map = {}, {}, {}, {}
 
     for b_i, b in enumerate(bundles):
         src_i, dst_i = col_maps[b_i]
+        native_genes = bundle_gene_sets[b_i]
         for r_i, rec in enumerate(b.records):
             if int(rec.n_pseudobulks_treated) <= 0:
                 continue
@@ -461,6 +460,7 @@ def _build_tier3_eval_dataset(
             gens_map[cid] = gens_idx[cid]
             trunc_map[cid] = trunc_idx[cid]
             tele_map[cid] = tele_idx.get(cid, {})
+            valid_genes_map[cid] = native_genes
 
     if not item_ids:
         return None
@@ -480,11 +480,12 @@ def _build_tier3_eval_dataset(
         compartments=comps,
         is_leakage_control=leaks,
         telemetry_by_id=tele_map,
+        valid_genes_by_id=valid_genes_map,
     )
 
 
 def _build_probe_prompts(
-    manifest: Mapping[str, Any],
+    manifest_slice: Mapping[str, Any],
     *,
     tier1_bundle: Any | None,
     tier2_bundle: Any | None,
@@ -496,12 +497,12 @@ def _build_probe_prompts(
     tier2_prior_mode: str = "mean_global",
     tier3_prior_mode: str = "unconditioned",
 ) -> list[dict[str, Any]]:
-    """Construct deduplicable cross-tier prompt items for the Tier 4 probe manifest."""
+    """Construct deduplicable cross-tier prompt items for a manifest or `quant_subset` slice."""
     items: list[dict[str, Any]] = []
 
-    if tier1_bundle is not None and manifest.get("tier1"):
+    if tier1_bundle is not None and manifest_slice.get("tier1"):
         t1_mean = _align_mean_vec(tier1_bundle.genes, tahoe_mean_deltas)
-        for entry in manifest["tier1"]:
+        for entry in manifest_slice["tier1"]:
             idx = int(entry["drug_idx"])
             ctrl = np.asarray(tier1_bundle.ctrl_expr[idx], dtype=np.float32)
             base = np.maximum(0.0, ctrl + t1_mean).astype(np.float32)
@@ -531,8 +532,8 @@ def _build_probe_prompts(
                 }
             )
 
-    if tier2_bundle is not None and manifest.get("tier2") and kg_sentences is not None:
-        t2_ids = {str(e["item_id"]) for e in manifest["tier2"]}
+    if tier2_bundle is not None and manifest_slice.get("tier2") and kg_sentences is not None:
+        t2_ids = {str(e["item_id"]) for e in manifest_slice["tier2"]}
         all_t2_items, _ = build_tier2_prompt_items(
             tier2_bundle,
             kg_sentences,
@@ -559,8 +560,8 @@ def _build_probe_prompts(
                     }
                 )
 
-    if tier3_bundles and manifest.get("tier3"):
-        t3_ids = {str(e["item_id"]) for e in manifest["tier3"]}
+    if tier3_bundles and manifest_slice.get("tier3"):
+        t3_ids = {str(e["item_id"]) for e in manifest_slice["tier3"]}
         for b in tier3_bundles:
             t3_mean = _align_mean_vec(b.gene_names, tisch_mean_deltas)
             for r_i, rec in enumerate(b.records):
@@ -612,7 +613,7 @@ def _dedup_and_fanout_run(
     out_jsonl: Path,
     unique_jsonl: Path,
     resume: bool = True,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Run generation only on unique `prompt_sha256` entries, then fan out atomically to all items."""
     if not resume:
         for p in (out_jsonl, unique_jsonl):
@@ -637,7 +638,11 @@ def _dedup_and_fanout_run(
         f"[tier4] Dedup: {len(prompt_items)} probe items -> {len(unique_items)} unique prompts ({out_jsonl.name})",
         flush=True,
     )
-    completed_unique = run_unique_fn(unique_items, unique_jsonl)
+    raw_res = run_unique_fn(unique_items, unique_jsonl)
+    if isinstance(raw_res, tuple) and len(raw_res) == 2:
+        completed_unique, oom_report = raw_res
+    else:
+        completed_unique, oom_report = raw_res, None
 
     by_hash: dict[str, dict[str, Any]] = {}
     for rec in completed_unique.values():
@@ -663,8 +668,9 @@ def _dedup_and_fanout_run(
         }
         fanned.append(out_rec)
 
-    _atomic_write_jsonl(fanned, out_jsonl)
-    return fanned
+    if fanned:
+        _atomic_write_jsonl(fanned, out_jsonl)
+    return fanned, oom_report
 
 
 def _require_gpu(min_vram_gb: float = 14.0, require_bf16: bool = False) -> None:
@@ -687,7 +693,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--phase",
-        choices=("posthoc_cpu", "quant_t4", "sensitivity_l4", "eval_cpu", "all"),
+        choices=("posthoc_cpu", "quant_t4", "quant_l4", "sensitivity_l4", "eval_cpu", "all"),
         required=True,
         help="Execution phase.",
     )
@@ -706,17 +712,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--n-tier1-probe", type=int, default=25, help="Stratified Tier 1 SW 900 probe drugs (default: 25).")
     parser.add_argument("--n-tier2-probe", type=int, default=31, help="Tier 2 unseen primary probe contrasts (default: 31).")
     parser.add_argument("--n-tier3-unseen-probe", type=int, default=24, help="Stratified unseen Tier 3 probe contrasts (+4 GSE176021 = 28).")
+    parser.add_argument("--quant-probe-per-tier", type=int, default=10, help="Compact stratified quant subset size per tier (default: 10 -> 30 total).")
     parser.add_argument("--repeat-m-grid", type=int, nargs="+", default=list(DEFAULT_REPEAT_M_GRID))
     parser.add_argument("--truncation-budgets", type=int, nargs="+", default=list(DEFAULT_TRUNCATION_BUDGETS))
     parser.add_argument("--precisions", nargs="+", default=list(DEFAULT_QUANT_PRECISIONS), choices=("bf16", "int8", "nf4"))
     parser.add_argument("--topk-grid", type=int, nargs="+", default=list(DEFAULT_TOPK_GRID))
-    parser.add_argument("--num-repeats", type=int, default=5, help="Stochastic repeats M per prompt (default: 5).")
+    parser.add_argument("--quant-num-repeats", type=int, default=3, help="Repeats M per prompt in HF quant phase (default: 3).")
+    parser.add_argument("--quant-batch-size", type=int, default=3, help="Batched num_return_sequences in HF quant phase (default: 3, auto OOM fallback to 1).")
+    parser.add_argument("--num-repeats", type=int, default=3, help="Repeats M per prompt in L4 sensitivity phase (default: 3).")
+    parser.add_argument("--use-quant-subset-for-sensitivity", action=argparse.BooleanOptionalAction, default=True, help="Run L4 sensitivity on the compact 30-prompt stratified subset (default: True).")
+    parser.add_argument("--run-int8-on-l4", action="store_true", default=False, help="After L4 vLLM closes in sensitivity_l4, also run HF int8 quantization on L4 (preserving any T4 OOM record).")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="Full token budget (default: 8192).")
-    parser.add_argument("--quant-batch-size", type=int, default=1, help="HF quantization batch size (default: 1 for 16 GB T4).")
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--use-hf-tokenizer", action="store_true", default=False, help="Use real HF Gemma tokenizer for post-hoc prefix truncation.")
+    parser.add_argument("--use-hf-tokenizer", action=argparse.BooleanOptionalAction, default=True, help="Auto-load real Gemma 4 tokenizer.json (~40 MB, 0 GPU) for exact post-hoc truncation (default: True).")
     parser.add_argument("--resume", dest="resume", action="store_true", default=True)
     parser.add_argument("--no-resume", dest="resume", action="store_false")
     parser.add_argument("--skip-gpu-check", action="store_true", default=False)
@@ -748,7 +758,7 @@ def _load_all_bundles(artifacts: Mapping[str, Path | None]) -> tuple[Any | None,
 
 
 def _load_optional_tokenizer(args: argparse.Namespace, hf_token: str | None) -> Any | None:
-    if not getattr(args, "use_hf_tokenizer", False):
+    if not getattr(args, "use_hf_tokenizer", True):
         return None
     try:
         from transformers import AutoTokenizer
@@ -775,11 +785,18 @@ def _ensure_probe_manifest_and_prompts(
     tahoe_md: Mapping[str, float],
     tisch_md: Mapping[str, float],
     hf_token: str | None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load or build `tier4_probe_manifest.json` (with 30-prompt `quant_subset`) and prompt JSONLs."""
     manifest_path = out_dir / "tier4_probe_manifest.json"
+    need_rebuild = True
+    manifest: dict[str, Any] = {}
     if manifest_path.is_file():
-        manifest = load_probe_manifest(manifest_path)
-    else:
+        loaded = load_probe_manifest(manifest_path)
+        if isinstance(loaded.get("quant_subset"), dict) and loaded["quant_subset"].get("counts", {}).get("total", 0) > 0:
+            manifest = loaded
+            need_rebuild = False
+
+    if need_rebuild:
         manifest = build_tier4_probe_manifest(
             tier1_bundle=t1_b,
             tier2_bundle=t2_b,
@@ -787,16 +804,20 @@ def _ensure_probe_manifest_and_prompts(
             n_tier1=int(args.n_tier1_probe),
             n_tier2=int(args.n_tier2_probe),
             n_tier3_unseen=int(args.n_tier3_unseen_probe),
+            quant_probe_per_tier=int(args.quant_probe_per_tier),
             seed=int(args.seed),
         )
         save_probe_manifest(manifest, manifest_path)
 
-    prompts_path = out_dir / "tier4_probe_prompts.jsonl"
-    if prompts_path.is_file() and getattr(args, "resume", True):
-        prompts = _load_jsonl_list(prompts_path)
+    full_prompts_path = out_dir / "tier4_probe_prompts.jsonl"
+    quant_prompts_path = out_dir / "tier4_quant_prompts.jsonl"
+
+    kg: dict[str, str] | None = None
+    if full_prompts_path.is_file() and getattr(args, "resume", True) and not need_rebuild:
+        full_prompts = _load_jsonl_list(full_prompts_path)
     else:
         kg = _load_optional_kg(args, hf_token) if t2_b is not None else None
-        prompts = _build_probe_prompts(
+        full_prompts = _build_probe_prompts(
             manifest,
             tier1_bundle=t1_b,
             tier2_bundle=t2_b,
@@ -806,25 +827,44 @@ def _ensure_probe_manifest_and_prompts(
             kg_sentences=kg,
             top_k=1000,
         )
-        _atomic_write_jsonl(prompts, prompts_path)
-    return manifest, prompts
+        _atomic_write_jsonl(full_prompts, full_prompts_path)
+
+    if quant_prompts_path.is_file() and getattr(args, "resume", True) and not need_rebuild:
+        quant_prompts = _load_jsonl_list(quant_prompts_path)
+    else:
+        if kg is None and t2_b is not None:
+            kg = _load_optional_kg(args, hf_token)
+        quant_prompts = _build_probe_prompts(
+            manifest["quant_subset"],
+            tier1_bundle=t1_b,
+            tier2_bundle=t2_b,
+            tier3_bundles=t3_bs,
+            tahoe_mean_deltas=tahoe_md,
+            tisch_mean_deltas=tisch_md,
+            kg_sentences=kg,
+            top_k=1000,
+        )
+        _atomic_write_jsonl(quant_prompts, quant_prompts_path)
+
+    return manifest, full_prompts, quant_prompts
 
 
 def run_phase_posthoc_cpu(args: argparse.Namespace) -> dict[str, Any]:
-    """Phase A (CPU High-RAM, 0 GPU CUs): probe manifest + post-hoc M & truncation ablations."""
+    """Phase A (CPU High-RAM, 0 GPU CUs): probe manifest + zero-leakage post-hoc M & truncation ablations."""
     _, out_dir, artifacts, hf_token = _init_runtime(args)
     t1_b, t2_b, t3_bs = _load_all_bundles(artifacts)
 
-    tahoe_dec, tahoe_md, _ = _load_decoder_bundle("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
-    t2_dec, t2_md, t2_dec_name = _load_decoder_bundle(
-        "lusc_bulk", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token, lusc_bulk_dir=artifacts["lusc_bulk_dir"]
-    )
-    tisch_dec, tisch_md, _ = _load_decoder_bundle("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    tahoe_dec, tahoe_md = _load_pretrained_cpu("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    tisch_dec, tisch_md = _load_pretrained_cpu("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
 
-    manifest, prompts = _ensure_probe_manifest_and_prompts(
+    manifest, full_prompts, quant_prompts = _ensure_probe_manifest_and_prompts(
         args, out_dir, t1_b, t2_b, t3_bs, tahoe_md, tisch_md, hf_token
     )
-    print(f"[tier4-posthoc] Probe manifest counts={manifest['counts']} | probe prompts={len(prompts)}", flush=True)
+    print(
+        f"[tier4-posthoc] Probe counts={manifest['counts']} | full_prompts={len(full_prompts)} | "
+        f"quant_subset_prompts={len(quant_prompts)}",
+        flush=True,
+    )
 
     full_datasets: list[TierEvalDataset] = []
     if t1_b is not None and artifacts["tier1_ckpt"] is not None:
@@ -832,7 +872,8 @@ def run_phase_posthoc_cpu(args: argparse.Namespace) -> dict[str, Any]:
         if ds1 is not None:
             full_datasets.append(ds1)
     if t2_b is not None and artifacts["tier2_ckpt"] is not None:
-        ds2 = _build_tier2_eval_dataset(t2_b, artifacts["tier2_ckpt"], t2_dec, t2_md, decoder_name=t2_dec_name)
+        # Strictly zero-leakage pretrained `tahoe` (never in-sample full-refit `lusc_bulk`)
+        ds2 = _build_tier2_eval_dataset(t2_b, artifacts["tier2_ckpt"], tahoe_dec, tahoe_md, decoder_name="tahoe")
         if ds2 is not None:
             full_datasets.append(ds2)
     if t3_bs and artifacts["tier3_ckpt"] is not None:
@@ -852,92 +893,166 @@ def run_phase_posthoc_cpu(args: argparse.Namespace) -> dict[str, Any]:
         repeat_m_rows=repeat_rows,
         truncation_rows=trunc_rows,
         probe_manifest=manifest,
-        extra_metadata={"phase": "posthoc_cpu", "tiers_evaluated": [d.tier_name for d in full_datasets]},
+        extra_metadata={
+            "phase": "posthoc_cpu",
+            "tiers_evaluated": [d.tier_name for d in full_datasets],
+            "tier2_decoder_zero_leakage": "tahoe",
+            "tokenizer_mode": "hf_tokenizer" if tok is not None else "deterministic_approx",
+        },
     )
     print(
-        f"[tier4-posthoc] Saved repeat-M ({len(repeat_rows)} rows) & truncation ({len(trunc_rows)} rows) -> {out_dir}",
+        f"[tier4-posthoc] Saved repeat-M ({len(repeat_rows)} rows) & truncation ({len(trunc_rows)} rows, "
+        f"tokenizer={'hf' if tok is not None else 'approx'}) -> {out_dir}",
         flush=True,
     )
     return summary
 
 
+def _run_quant_precisions(
+    args: argparse.Namespace,
+    *,
+    precisions: Sequence[str],
+    out_dir: Path,
+    quant_prompts: Sequence[dict[str, Any]],
+    hf_token: str | None,
+    is_t4_run: bool,
+) -> dict[str, Any]:
+    per_prec_summary: dict[str, Any] = {}
+    for prec in precisions:
+        prec_str = str(prec)
+        print(
+            f"[tier4-quant] Starting precision={prec_str} on {len(quant_prompts)} compact probe items "
+            f"(M={args.quant_num_repeats}, batch_size={args.quant_batch_size}, pinned GPU 0)...",
+            flush=True,
+        )
+        q_cfg = HFQuantConfig(
+            model_id=args.model_id,
+            precision=prec_str,
+            temperature=float(args.temperature),
+            top_p=float(args.top_p),
+            max_new_tokens=int(args.max_new_tokens),
+            num_repeats=int(args.quant_num_repeats),
+            batch_size=int(args.quant_batch_size),
+            cache_dir=str(args.hf_cache_dir),
+            seed=int(args.seed),
+        )
+        out_jsonl = out_dir / f"quant_{prec_str}_generations.jsonl"
+        uniq_jsonl = out_dir / f"quant_{prec_str}_unique_generations.jsonl"
+
+        fanned, oom_report = _dedup_and_fanout_run(
+            quant_prompts,
+            run_unique_fn=lambda u_items, u_path, _cfg=q_cfg: run_hf_quant_inference(
+                u_items, u_path, _cfg, hf_token=hf_token
+            ),
+            out_jsonl=out_jsonl,
+            unique_jsonl=uniq_jsonl,
+            resume=bool(args.resume),
+        )
+
+        if oom_report is not None and oom_report.get("oom_on_gpu"):
+            oom_fname = f"quant_{prec_str}_t4_oom.json" if is_t4_run else f"quant_{prec_str}_oom.json"
+            oom_path = atomic_write_json(out_dir / oom_fname, oom_report)
+            print(
+                f"[tier4-quant] HONEST CUDA OOM recorded for precision={prec_str} "
+                f"(fits_in_16gb_t4=False) -> {oom_path}",
+                flush=True,
+            )
+            per_prec_summary[prec_str] = {
+                "n_completed": len(fanned),
+                "oom_on_gpu": True,
+                "oom_report_json": str(oom_path),
+                "fits_in_16gb_t4": False,
+                "peak_vram_allocated_gb": float(oom_report.get("peak_vram_allocated_gb", 0.0)),
+                "peak_vram_reserved_gb": float(oom_report.get("peak_vram_reserved_gb", 0.0)),
+            }
+        else:
+            vram_alloc = max((float(r.get("peak_vram_allocated_gb", 0.0)) for r in fanned), default=0.0)
+            vram_res = max((float(r.get("peak_vram_reserved_gb", 0.0)) for r in fanned), default=0.0)
+            t4_oom_exists = (out_dir / f"quant_{prec_str}_t4_oom.json").is_file()
+            per_prec_summary[prec_str] = {
+                "n_completed": len(fanned),
+                "oom_on_gpu": False,
+                "generations_jsonl": str(out_jsonl),
+                "peak_vram_allocated_gb": vram_alloc,
+                "peak_vram_reserved_gb": vram_res,
+                "fits_in_16gb_t4": False if t4_oom_exists else bool(max(vram_alloc, vram_res) <= 16.0),
+            }
+    return per_prec_summary
+
+
 def run_phase_quant_t4(args: argparse.Namespace) -> dict[str, Any]:
-    """Phase B (Colab T4 16 GB GPU): Resumable HF `nf4` / `int8` quantization probes with VRAM telemetry."""
+    """Phase B (Colab T4 16 GB GPU): Resumable HF `nf4` / `int8` probes on 30-prompt subset with OOM guard."""
     _, out_dir, artifacts, hf_token = _init_runtime(args)
     if not args.skip_gpu_check:
         _require_gpu(min_vram_gb=14.0, require_bf16=False)
 
     t1_b, t2_b, t3_bs = _load_all_bundles(artifacts)
-    _, tahoe_md, _ = _load_decoder_bundle("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
-    _, tisch_md, _ = _load_decoder_bundle("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
-    manifest, prompts = _ensure_probe_manifest_and_prompts(
+    _, tahoe_md = _load_pretrained_cpu("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    _, tisch_md = _load_pretrained_cpu("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    manifest, _, quant_prompts = _ensure_probe_manifest_and_prompts(
         args, out_dir, t1_b, t2_b, t3_bs, tahoe_md, tisch_md, hf_token
     )
-    if not prompts:
-        raise ValueError("No Tier 4 probe prompts available for quantization phase.")
+    if not quant_prompts:
+        raise ValueError("No Tier 4 quant_subset prompts available for quantization phase.")
 
-    per_prec_summary: dict[str, Any] = {}
-    for prec in args.precisions:
-        print(f"[tier4-quant] Starting precision={prec} on {len(prompts)} probe items...", flush=True)
-        q_cfg = HFQuantConfig(
-            model_id=args.model_id,
-            precision=str(prec),
-            temperature=float(args.temperature),
-            top_p=float(args.top_p),
-            max_new_tokens=int(args.max_new_tokens),
-            num_repeats=int(args.num_repeats),
-            batch_size=int(args.quant_batch_size),
-            cache_dir=str(args.hf_cache_dir),
-            seed=int(args.seed),
-        )
-        out_jsonl = out_dir / f"quant_{prec}_generations.jsonl"
-        uniq_jsonl = out_dir / f"quant_{prec}_unique_generations.jsonl"
-
-        def _run_q(u_items: Sequence[dict[str, Any]], u_path: Path) -> dict[str, dict[str, Any]]:
-            runner = HFQuantCellGemmaRunner(q_cfg, hf_token=hf_token)
-            try:
-                return runner.run(u_items, u_path)
-            finally:
-                runner.close()
-
-        fanned = _dedup_and_fanout_run(
-            prompts,
-            run_unique_fn=_run_q,
-            out_jsonl=out_jsonl,
-            unique_jsonl=uniq_jsonl,
-            resume=bool(args.resume),
-        )
-        vram_alloc = max((float(r.get("peak_vram_allocated_gb", 0.0)) for r in fanned), default=0.0)
-        vram_res = max((float(r.get("peak_vram_reserved_gb", 0.0)) for r in fanned), default=0.0)
-        per_prec_summary[str(prec)] = {
-            "n_completed": len(fanned),
-            "generations_jsonl": str(out_jsonl),
-            "peak_vram_allocated_gb": vram_alloc,
-            "peak_vram_reserved_gb": vram_res,
-            "fits_in_16gb_t4": bool(max(vram_alloc, vram_res) <= 16.0),
-        }
-
-    summary = {"phase": "quant_t4", "probe_counts": manifest["counts"], "precisions": per_prec_summary}
+    per_prec = _run_quant_precisions(
+        args,
+        precisions=args.precisions,
+        out_dir=out_dir,
+        quant_prompts=quant_prompts,
+        hf_token=hf_token,
+        is_t4_run=True,
+    )
+    summary = {"phase": "quant_t4", "quant_subset_counts": manifest["quant_subset"]["counts"], "precisions": per_prec}
     atomic_write_json(out_dir / "tier4_quant_t4_summary.json", summary)
     if args.auto_unassign or should_auto_unassign(default=False):
         unassign_colab_runtime(enabled=True, delay_seconds=5.0)
     return summary
 
 
+def run_phase_quant_l4(args: argparse.Namespace) -> dict[str, Any]:
+    """Optional L4 GPU (24 GB) quantization phase (e.g., `int8` fallback after T4 OOM)."""
+    _, out_dir, artifacts, hf_token = _init_runtime(args)
+    if not args.skip_gpu_check:
+        _require_gpu(min_vram_gb=22.0, require_bf16=True)
+
+    t1_b, t2_b, t3_bs = _load_all_bundles(artifacts)
+    _, tahoe_md = _load_pretrained_cpu("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    _, tisch_md = _load_pretrained_cpu("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    manifest, _, quant_prompts = _ensure_probe_manifest_and_prompts(
+        args, out_dir, t1_b, t2_b, t3_bs, tahoe_md, tisch_md, hf_token
+    )
+    per_prec = _run_quant_precisions(
+        args,
+        precisions=args.precisions,
+        out_dir=out_dir,
+        quant_prompts=quant_prompts,
+        hf_token=hf_token,
+        is_t4_run=False,
+    )
+    summary = {"phase": "quant_l4", "quant_subset_counts": manifest["quant_subset"]["counts"], "precisions": per_prec}
+    atomic_write_json(out_dir / "tier4_quant_l4_summary.json", summary)
+    if args.auto_unassign or should_auto_unassign(default=False):
+        unassign_colab_runtime(enabled=True, delay_seconds=5.0)
+    return summary
+
+
 def run_phase_sensitivity_l4(args: argparse.Namespace) -> dict[str, Any]:
-    """Phase C (Colab L4 24 GB GPU, bf16 vLLM): top-K, prior-mode & live 550-token probes."""
+    """Phase C (Colab L4 24 GB GPU, bf16 vLLM): top-K, prior-mode, live 550 & optional L4 int8."""
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     _, out_dir, artifacts, hf_token = _init_runtime(args)
     if not args.skip_gpu_check:
         _require_gpu(min_vram_gb=22.0, require_bf16=True)
 
     t1_b, t2_b, t3_bs = _load_all_bundles(artifacts)
-    _, tahoe_md, _ = _load_decoder_bundle("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
-    _, tisch_md, _ = _load_decoder_bundle("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    _, tahoe_md = _load_pretrained_cpu("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    _, tisch_md = _load_pretrained_cpu("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
     kg = _load_optional_kg(args, hf_token) if t2_b is not None else None
-    manifest, base_prompts = _ensure_probe_manifest_and_prompts(
+    manifest, full_prompts, quant_prompts = _ensure_probe_manifest_and_prompts(
         args, out_dir, t1_b, t2_b, t3_bs, tahoe_md, tisch_md, hf_token
     )
+    active_slice = manifest["quant_subset"] if args.use_quant_subset_for_sensitivity else manifest
+    base_prompts = quant_prompts if args.use_quant_subset_for_sensitivity else full_prompts
 
     from huggingface_hub import snapshot_download
 
@@ -968,7 +1083,6 @@ def run_phase_sensitivity_l4(args: argparse.Namespace) -> dict[str, Any]:
             seed=int(args.seed),
         )
 
-    # Load vLLM once and reuse across all sensitivity batches (saves ~4-6 min L4 startup)
     base_v_cfg = _make_vllm_cfg(int(args.max_new_tokens))
     runner = VLLMCellGemmaRunner(base_v_cfg)
     runs_done: dict[str, int] = {}
@@ -978,7 +1092,7 @@ def run_phase_sensitivity_l4(args: argparse.Namespace) -> dict[str, Any]:
                 cfg_override = _make_vllm_cfg(int(max_toks))
                 runner.cfg = cfg_override
                 runner.sampling_params = build_vllm_sampling_params(runner.tokenizer, cfg_override)
-            fanned = _dedup_and_fanout_run(
+            fanned, _ = _dedup_and_fanout_run(
                 items,
                 run_unique_fn=lambda u_items, u_path: runner.run(u_items, u_path),
                 out_jsonl=out_j,
@@ -990,7 +1104,7 @@ def run_phase_sensitivity_l4(args: argparse.Namespace) -> dict[str, Any]:
         # 1. Input top_k in {250, 500} (K=1000 reuses cached bf16 generations)
         for k in sorted({int(x) for x in args.topk_grid if int(x) != 1000}):
             k_prompts = _build_probe_prompts(
-                manifest,
+                active_slice,
                 tier1_bundle=t1_b,
                 tier2_bundle=t2_b,
                 tier3_bundles=t3_bs,
@@ -1008,7 +1122,7 @@ def run_phase_sensitivity_l4(args: argparse.Namespace) -> dict[str, Any]:
 
         # 2. Prior-mode conditioning flip (Tier 2 -> unconditioned; Tier 3 -> mean_global)
         prior_flip_prompts = _build_probe_prompts(
-            {"tier1": [], "tier2": manifest.get("tier2", []), "tier3": manifest.get("tier3", [])},
+            {"tier1": [], "tier2": active_slice.get("tier2", []), "tier3": active_slice.get("tier3", [])},
             tier1_bundle=None,
             tier2_bundle=t2_b,
             tier3_bundles=t3_bs,
@@ -1036,7 +1150,19 @@ def run_phase_sensitivity_l4(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         runner.close()
 
-    summary = {"phase": "sensitivity_l4", "runs": runs_done}
+    l4_int8_summary: dict[str, Any] | None = None
+    if bool(getattr(args, "run_int8_on_l4", False)):
+        print("[tier4-sensitivity] vLLM closed cleanly; running HF int8 accuracy/VRAM probe on L4...", flush=True)
+        l4_int8_summary = _run_quant_precisions(
+            args,
+            precisions=("int8",),
+            out_dir=out_dir,
+            quant_prompts=quant_prompts,
+            hf_token=hf_token,
+            is_t4_run=False,
+        )
+
+    summary = {"phase": "sensitivity_l4", "runs": runs_done, "l4_int8_fallback": l4_int8_summary}
     atomic_write_json(out_dir / "tier4_sensitivity_l4_summary.json", summary)
     if args.auto_unassign or should_auto_unassign(default=False):
         unassign_colab_runtime(enabled=True, delay_seconds=5.0)
@@ -1044,55 +1170,71 @@ def run_phase_sensitivity_l4(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
-    """Phase D (CPU High-RAM, 0 GPU CUs): Aggregate all available Tier 4 phases & evaluate Gate 6."""
+    """Phase D (CPU High-RAM, 0 GPU CUs): Zero-leakage Gate 6 aggregation across all available phases."""
     _, out_dir, artifacts, hf_token = _init_runtime(args)
     t1_b, t2_b, t3_bs = _load_all_bundles(artifacts)
 
-    tahoe_dec, tahoe_md, _ = _load_decoder_bundle("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
-    t2_dec, t2_md, t2_dec_name = _load_decoder_bundle(
-        "lusc_bulk", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token, lusc_bulk_dir=artifacts["lusc_bulk_dir"]
-    )
-    tisch_dec, tisch_md, _ = _load_decoder_bundle("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    tahoe_dec, tahoe_md = _load_pretrained_cpu("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    tisch_dec, tisch_md = _load_pretrained_cpu("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
 
-    manifest, _ = _ensure_probe_manifest_and_prompts(
+    manifest, _, _ = _ensure_probe_manifest_and_prompts(
         args, out_dir, t1_b, t2_b, t3_bs, tahoe_md, tisch_md, hf_token
     )
-    t1_probe_ids = {str(x["item_id"]) for x in manifest.get("tier1", [])}
-    t2_probe_ids = {str(x["item_id"]) for x in manifest.get("tier2", [])}
-    t3_probe_ids = {str(x["item_id"]) for x in manifest.get("tier3", [])}
+    q_slice = manifest["quant_subset"]
+    q_t1_ids = {str(x["item_id"]) for x in q_slice.get("tier1", [])}
+    q_t2_ids = {str(x["item_id"]) for x in q_slice.get("tier2", [])}
+    q_t3_ids = {str(x["item_id"]) for x in q_slice.get("tier3", [])}
 
-    def _build_probe_ds_for_ckpt(ckpt_t1: Path | None, ckpt_t2: Path | None, ckpt_t3: Path | None) -> list[TierEvalDataset]:
+    s_slice = q_slice if args.use_quant_subset_for_sensitivity else manifest
+    s_t1_ids = {str(x["item_id"]) for x in s_slice.get("tier1", [])}
+    s_t2_ids = {str(x["item_id"]) for x in s_slice.get("tier2", [])}
+    s_t3_ids = {str(x["item_id"]) for x in s_slice.get("tier3", [])}
+
+    def _build_subset_ds(
+        ckpt_t1: Path | None,
+        ckpt_t2: Path | None,
+        ckpt_t3: Path | None,
+        ids_t1: set[str],
+        ids_t2: set[str],
+        ids_t3: set[str],
+    ) -> list[TierEvalDataset]:
         ds_list: list[TierEvalDataset] = []
         if t1_b is not None and ckpt_t1 is not None and ckpt_t1.is_file():
-            d1 = _build_tier1_eval_dataset(t1_b, ckpt_t1, tahoe_dec, tahoe_md, subset_ids=t1_probe_ids, decoder_name="tahoe")
+            d1 = _build_tier1_eval_dataset(t1_b, ckpt_t1, tahoe_dec, tahoe_md, subset_ids=ids_t1, decoder_name="tahoe")
             if d1 is not None:
                 ds_list.append(d1)
         if t2_b is not None and ckpt_t2 is not None and ckpt_t2.is_file():
-            d2 = _build_tier2_eval_dataset(t2_b, ckpt_t2, t2_dec, t2_md, subset_ids=t2_probe_ids, decoder_name=t2_dec_name)
+            # Strictly zero-leakage pretrained `tahoe` (never in-sample `lusc_bulk`)
+            d2 = _build_tier2_eval_dataset(t2_b, ckpt_t2, tahoe_dec, tahoe_md, subset_ids=ids_t2, decoder_name="tahoe")
             if d2 is not None:
                 ds_list.append(d2)
         if t3_bs and ckpt_t3 is not None and ckpt_t3.is_file():
-            d3 = _build_tier3_eval_dataset(t3_bs, ckpt_t3, tisch_dec, tisch_md, subset_ids=t3_probe_ids, prior_mode="unconditioned", decoder_name="tisch")
+            d3 = _build_tier3_eval_dataset(t3_bs, ckpt_t3, tisch_dec, tisch_md, subset_ids=ids_t3, prior_mode="unconditioned", decoder_name="tisch")
             if d3 is not None:
                 ds_list.append(d3)
         return ds_list
 
-    # 1. Post-hoc repeat-M & truncation (load saved CSVs or compute fresh)
+    # 1. Post-hoc repeat-M & truncation (recompute if saved CSV used stale in-sample lusc_bulk or is absent)
     repeat_csv = out_dir / "tier4_repeat_m_ablation.csv"
     trunc_csv = out_dir / "tier4_truncation_ablation.csv"
+    reuse_posthoc = False
     if repeat_csv.is_file() and trunc_csv.is_file():
-        repeat_rows = pd.read_csv(repeat_csv).to_dict(orient="records")
-        trunc_rows = [
-            r for r in pd.read_csv(trunc_csv).to_dict(orient="records") if str(r.get("source")) != "live_550"
-        ]
-    else:
+        rep_df = pd.read_csv(repeat_csv)
+        tr_df = pd.read_csv(trunc_csv)
+        t2_decs = set(rep_df.loc[rep_df["tier"] == "tier2", "decoder_name"].astype(str))
+        if "lusc_bulk" not in t2_decs:
+            repeat_rows = rep_df.to_dict(orient="records")
+            trunc_rows = [r for r in tr_df.to_dict(orient="records") if str(r.get("source")) != "live_550"]
+            reuse_posthoc = True
+
+    if not reuse_posthoc:
         full_datasets: list[TierEvalDataset] = []
         if t1_b is not None and artifacts["tier1_ckpt"] is not None:
             d1 = _build_tier1_eval_dataset(t1_b, artifacts["tier1_ckpt"], tahoe_dec, tahoe_md, decoder_name="tahoe")
             if d1 is not None:
                 full_datasets.append(d1)
         if t2_b is not None and artifacts["tier2_ckpt"] is not None:
-            d2 = _build_tier2_eval_dataset(t2_b, artifacts["tier2_ckpt"], t2_dec, t2_md, decoder_name=t2_dec_name)
+            d2 = _build_tier2_eval_dataset(t2_b, artifacts["tier2_ckpt"], tahoe_dec, tahoe_md, decoder_name="tahoe")
             if d2 is not None:
                 full_datasets.append(d2)
         if t3_bs and artifacts["tier3_ckpt"] is not None:
@@ -1103,54 +1245,63 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
         repeat_rows = evaluate_repeat_m_ablation(full_datasets, m_grid=args.repeat_m_grid, seed=int(args.seed))
         trunc_rows = evaluate_truncation_ablation(full_datasets, budgets=args.truncation_budgets, tokenizer=tok)
 
-    # 2. Live 550-token truncation verification (if sensitivity_l4 ran)
+    # 2. Live 550-token truncation verification (matched to sensitivity subset)
     live550_jsonl = out_dir / "tier4_live_trunc550_generations.jsonl"
     if live550_jsonl.is_file():
-        live_ds = _build_probe_ds_for_ckpt(live550_jsonl, live550_jsonl, live550_jsonl)
+        live_ds = _build_subset_ds(live550_jsonl, live550_jsonl, live550_jsonl, s_t1_ids, s_t2_ids, s_t3_ids)
         trunc_rows = list(trunc_rows) + evaluate_live_truncation_verification(live_ds, trunc_rows)
 
-    # 3. Quantization (bf16 cached reference vs available int8/nf4)
-    bf16_probe_ds = _build_probe_ds_for_ckpt(artifacts["tier1_ckpt"], artifacts["tier2_ckpt"], artifacts["tier3_ckpt"])
+    # 3. Quantization (bf16 cached reference vs available int8/nf4 on exact quant_subset + any T4 OOM reports)
+    bf16_quant_ds = _build_subset_ds(artifacts["tier1_ckpt"], artifacts["tier2_ckpt"], artifacts["tier3_ckpt"], q_t1_ids, q_t2_ids, q_t3_ids)
     quant_map: dict[str, list[TierEvalDataset]] = {}
-    if bf16_probe_ds:
-        quant_map["bf16"] = bf16_probe_ds
+    oom_reports: dict[str, dict[str, Any]] = {}
+    if bf16_quant_ds:
+        quant_map["bf16"] = bf16_quant_ds
     for prec in ("int8", "nf4"):
         q_jsonl = out_dir / f"quant_{prec}_generations.jsonl"
         if q_jsonl.is_file():
-            q_ds = _build_probe_ds_for_ckpt(q_jsonl, q_jsonl, q_jsonl)
+            q_ds = _build_subset_ds(q_jsonl, q_jsonl, q_jsonl, q_t1_ids, q_t2_ids, q_t3_ids)
             if q_ds:
                 quant_map[prec] = q_ds
-    quant_rows = evaluate_quantization_ablation(quant_map) if len(quant_map) >= 2 else []
+        t4_oom_p = out_dir / f"quant_{prec}_t4_oom.json"
+        if t4_oom_p.is_file():
+            oom_reports[prec] = json.loads(t4_oom_p.read_text(encoding="utf-8"))
+    quant_rows = (
+        evaluate_quantization_ablation(quant_map, oom_reports=oom_reports)
+        if (len(quant_map) >= 2 or oom_reports)
+        else []
+    )
 
-    # 4. Top-K sensitivity (K=1000 cached ref vs available K=250, 500)
+    # 4. Top-K sensitivity (K=1000 cached ref vs available K=250, 500 on exact sensitivity subset)
+    bf16_sens_ds = _build_subset_ds(artifacts["tier1_ckpt"], artifacts["tier2_ckpt"], artifacts["tier3_ckpt"], s_t1_ids, s_t2_ids, s_t3_ids)
     topk_map: dict[int, list[TierEvalDataset]] = {}
-    if bf16_probe_ds:
-        topk_map[1000] = bf16_probe_ds
+    if bf16_sens_ds:
+        topk_map[1000] = bf16_sens_ds
     for k in sorted({int(x) for x in args.topk_grid if int(x) != 1000}):
         k_jsonl = out_dir / f"tier4_topk_k{k}_generations.jsonl"
         if k_jsonl.is_file():
-            k_ds = _build_probe_ds_for_ckpt(k_jsonl, k_jsonl, k_jsonl)
+            k_ds = _build_subset_ds(k_jsonl, k_jsonl, k_jsonl, s_t1_ids, s_t2_ids, s_t3_ids)
             if k_ds:
                 topk_map[k] = k_ds
     topk_rows = evaluate_topk_ablation(topk_map) if len(topk_map) >= 2 else []
 
-    # 5. Prior-mode conditioning sensitivity (Tier 2 & Tier 3)
+    # 5. Prior-mode conditioning sensitivity (apples-to-apples SAME pretrained decoder per tier!)
     prior_flip_jsonl = out_dir / "tier4_prior_mode_flipped_generations.jsonl"
     prior_rows: list[dict[str, Any]] = []
     if prior_flip_jsonl.is_file():
         mode_map: dict[str, list[TierEvalDataset]] = {"unconditioned": [], "mean_global": []}
-        # Tier 2: cached mean_global vs flipped unconditioned (using tahoe for unconditioned since lusc_bulk is single-task mean_global)
+        # Tier 2: BOTH mean_global (oh[7]) and unconditioned (oh[0]) decoded with pretrained `tahoe`
         if t2_b is not None and artifacts["tier2_ckpt"] is not None:
-            d2_mg = _build_tier2_eval_dataset(t2_b, artifacts["tier2_ckpt"], t2_dec, t2_md, subset_ids=t2_probe_ids, prior_mode="mean_global", decoder_name=t2_dec_name)
-            d2_uc = _build_tier2_eval_dataset(t2_b, prior_flip_jsonl, tahoe_dec, tahoe_md, subset_ids=t2_probe_ids, prior_mode="unconditioned", decoder_name="tahoe")
+            d2_mg = _build_tier2_eval_dataset(t2_b, artifacts["tier2_ckpt"], tahoe_dec, tahoe_md, subset_ids=s_t2_ids, prior_mode="mean_global", decoder_name="tahoe")
+            d2_uc = _build_tier2_eval_dataset(t2_b, prior_flip_jsonl, tahoe_dec, tahoe_md, subset_ids=s_t2_ids, prior_mode="unconditioned", decoder_name="tahoe")
             if d2_mg is not None:
                 mode_map["mean_global"].append(d2_mg)
             if d2_uc is not None:
                 mode_map["unconditioned"].append(d2_uc)
-        # Tier 3: cached unconditioned (tisch oh[0]) vs flipped mean_global (tisch oh[7])
+        # Tier 3: BOTH unconditioned (oh[0]) and mean_global (oh[7]) decoded with pretrained `tisch`
         if t3_bs and artifacts["tier3_ckpt"] is not None:
-            d3_uc = _build_tier3_eval_dataset(t3_bs, artifacts["tier3_ckpt"], tisch_dec, tisch_md, subset_ids=t3_probe_ids, prior_mode="unconditioned", decoder_name="tisch")
-            d3_mg = _build_tier3_eval_dataset(t3_bs, prior_flip_jsonl, tisch_dec, tisch_md, subset_ids=t3_probe_ids, prior_mode="mean_global", decoder_name="tisch_mean_global")
+            d3_uc = _build_tier3_eval_dataset(t3_bs, artifacts["tier3_ckpt"], tisch_dec, tisch_md, subset_ids=s_t3_ids, prior_mode="unconditioned", decoder_name="tisch")
+            d3_mg = _build_tier3_eval_dataset(t3_bs, prior_flip_jsonl, tisch_dec, tisch_md, subset_ids=s_t3_ids, prior_mode="mean_global", decoder_name="tisch")
             if d3_uc is not None:
                 mode_map["unconditioned"].append(d3_uc)
             if d3_mg is not None:
@@ -1176,7 +1327,7 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
         prior_mode_rows=prior_rows,
         probe_manifest=manifest,
         gate6_summary=gate6,
-        extra_metadata={"phase": "eval_cpu"},
+        extra_metadata={"phase": "eval_cpu", "tier2_decoder_zero_leakage": "tahoe", "t4_oom_reports": oom_reports},
     )
     print(
         f"[tier4-eval] Gate 6 status={gate6['status']} | passed={gate6['passed']} | "
@@ -1193,6 +1344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_phase_posthoc_cpu(args)
     elif args.phase == "quant_t4":
         run_phase_quant_t4(args)
+    elif args.phase == "quant_l4":
+        run_phase_quant_l4(args)
     elif args.phase == "sensitivity_l4":
         run_phase_sensitivity_l4(args)
     elif args.phase == "eval_cpu":
