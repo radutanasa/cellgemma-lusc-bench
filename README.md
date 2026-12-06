@@ -11,7 +11,7 @@ Documentation: [`docs/execution-plan.md`](docs/execution-plan.md) | [`docs/tier2
 | **Tier 1** *(In-domain control)* | Tahoe-100M `SW 900` (`CVCL_1731`, **seen in training**): 100 active 5.0 µM drugs across 5 plates | **Complete — Gate 1 GO** |
 | **Tier 2** *(Unseen bulk LUSC)* | 18 GEO studies (`GSE192870`–`GSE354489`, `GSE162676`, quarantined `GSE92742` `HCC15` L1000): 35 RNA-seq contrasts (`n = 31` unseen primary) + 6 pretrained decoders + baselines B1–B5 | **Complete — Gate 2 (32/35 pass), Gate 3 & B1–B5 baselines done** |
 | **Tier 2 Calibration** *(LUSC bulk decoder)* | Nested LOSO & LOCO CV for the 2,619-param assay-calibrated LUSC bulk `ExpressionDecoder` + ablations | **Complete — Gate 4 PASS** |
-| **Tier 3** *(Clinical LUSC scRNA-seq)* | **3A** `GSE207422` (BD Rhapsody whole TME, 7 LUSC scRNA + 12 pre-Tx bulk); **3B** `GSE243013` (151 clean anti-PD-1+chemo + 7 chemo-only LUSC) paired with untreated 10x `GSE154826` (5 LUSC, 35,679 immune cells; replaces TISCH2-leaked `GSE148071`); **3C** `GSE176021` (4 paired LUSC, CD3+ T-cell $\Delta_{\text{leak}}$ control) | **Phase A Gate 5 QC PASS** (`507` contrasts); **Phase B/C in progress** |
+| **Tier 3** *(Clinical LUSC scRNA-seq)* | **3A** `GSE207422` (BD Rhapsody whole TME, 7 LUSC scRNA + 12 pre-Tx bulk); **3B** `GSE243013` (151 clean anti-PD-1+chemo + 7 chemo-only LUSC) paired with untreated 10x `GSE154826` (5 LUSC, 35,679 immune cells; replaces TISCH2-leaked `GSE148071`); **3C** `GSE176021` (4 paired LUSC, CD3+ T-cell $\Delta_{\text{leak}}$ control) | **Complete — Gate 5 PASS** (`495` scored × `6` decoders = `2,970` rows) |
 | **Tier 4** *(Efficiency & ablations)* | Quantization (`bf16` / `int8` / `nf4` on T4), truncation, and prior ablations | **Planned** |
 
 ## Verified Results Summary
@@ -24,7 +24,20 @@ Documentation: [`docs/execution-plan.md`](docs/execution-plan.md) | [`docs/tier2
   - `cellgemma_lusc_bulk_loso = 0.1588` (calibration slope `0.5995`, overprediction rate `0.0198`).
   - `cellgemma_lusc_bulk_loco = 0.1586` (calibration slope `0.5747`, overprediction rate `0.0216`).
   - vs `ground_truth_ranked` exposure-bias ablation `0.1243` (slope `0.3437`, overprediction `0.0750`): `+0.0345` Pearson $\Delta$ lift and `~3.8×` lower overprediction from training on Stage 1 generated ranks.
-- **Tier 3 Clinical LUSC (Phase A Gate 5 QC PASS):** `507` total contrasts (`495` scored + `12` `GSE207422` pre-Tx bulk references), max `1543.00` target-sum normalization error `0.000105`. Prompts are **outcome-blind by default** (`--rebuild-prompts-only` supported), Phase B deduplicates inference by exact prompt SHA-256 and skips unscored bulk references, and Phase C enforces a zero-variance predicted-vector guard on responder AUROC (`tisch`, `mean_global`, `lusc_bulk`).
+- **Tier 3 Clinical LUSC (Complete — Gate 5 PASS, `495` scored contrasts × `6` decoders = `2,970` rows, `0` NaNs; `d14557e7` dead-BatchNorm guard):**
+
+| Decoder | Unseen $r$ (`n=491`) | Unseen `t_nk` $r$ (`n=164`) | Leaked `GSE176021` $r$ (`n=4`) | $\Delta_{\text{leak}}\ r$ `[95% CI]` | Unseen MSE | Chemo-Only $r$ |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: |
+| **`tisch`** *(oh[0], zero prior)* | `+0.0483` | `+0.0083` | **`+0.3350`** | **`+0.3268`** `[+0.1858, +0.4684]` | `0.00794` | `-0.0277` |
+| **`tisch_mean_global`** | `+0.0534` | `+0.0379` | **`+0.3110`** | **`+0.2730`** `[+0.1689, +0.3769]` | `0.00896` | `-0.0160` |
+| **`tisch_prior_only`** | `+0.0151` | `+0.0389` | `+0.0721` | `+0.0332` `[-0.0589, +0.1244]` | `0.00862` | `-0.0067` |
+| **`tahoe_mean_global`** | **`+0.0544`** | `+0.0331` | **`+0.3474`** | **`+0.3142`** `[+0.1859, +0.4428]` | `0.00780` | `-0.0083` |
+| **`tahoe_prior_only`** | `+0.0474` | `+0.0368` | `+0.1266` | `+0.0898` `[+0.0529, +0.1366]` | `0.00767` | `+0.0736` |
+| **`lusc_bulk`** *(cross-assay)* | `+0.0048` | `+0.0092` | `+0.0096` | `+0.0004` `[-0.0208, +0.0298]` | `0.03922` | `+0.0019` |
+
+  - **Stage 1 memorization drives TISCH2 leakage:** Pure Stage 1 `tisch` (`+0.3268` $\Delta_{\text{leak}}$) and `tisch_mean_global` (`+0.2730`) show large, significant leakage inflation on training-seen `GSE176021` (`+0.2389` over `tisch_prior_only`), whereas `tisch_prior_only` (`+0.0332`, CI crosses zero) and cross-assay `lusc_bulk` (`+0.0004`) do not.
+  - **Modest unseen non-T residual lift & cross-assay failure:** Stage 1 residuals add zero gain on unseen `t_nk` (`-0.0010` / `-0.0036` vs priors), give a modest overall unseen lift (`+0.0384` `tisch_mean_global` vs `tisch_prior_only`, led by `b_plasma` and `GSE207422` `epithelial_tumor`), and confirm bulk-calibrated `lusc_bulk` does not transfer directly to `S=1543 log1p` scRNA-seq (`MSE = 0.03922`).
+  - **Guarded responder separation:** Paired `GSE176021` yields chance responder AUROC (`0.50` across all 6 decoders); unpaired shared-donor cohorts (`GSE207422`, `GSE243013_vs_GSE154826`) are guarded to `NaN` (`unpaired_shared_donor=True`, `predictions_identical` flagged).
 
 ## Repository Layout
 
@@ -67,7 +80,7 @@ cellgemma-lusc-bench/
 │   ├── 04_tier2_inference_and_baselines.ipynb
 │   ├── 05_tier2_lusc_bulk_decoder.ipynb
 │   └── 06_tier3_clinical_lusc.ipynb
-└── tests/                                       # 137 offline CPU pytest unit tests
+└── tests/                                       # 140 offline CPU pytest unit tests
 ```
 
 ## Setup & Execution
@@ -102,10 +115,10 @@ colab upload -s t3-l4 .env /content/.env
 colab exec -s t3-l4 -c "VLLM_ENABLE_V1_MULTIPROCESSING=0 PYTHONUNBUFFERED=1 python /content/cellgemma-lusc-bench/scripts/run_tier3_clinical.py --phase inference --tier3-dir /content/drive/MyDrive/cellgemma-lusc-bench/tier3/processed --out-dir /content/drive/MyDrive/cellgemma-lusc-bench/results/tier3_clinical --hf-cache-dir /content/hf_cache --max-new-tokens 8192 --temperature 0.7 --top-p 1.0 --seed 42 --resume" --timeout 0
 colab runtime unassign -s t3-l4
 
-# Phase C: CPU High-RAM multi-decoder eval & T-cell-stratified Delta_leak (0 GPU CUs)
+# Phase C: CPU High-RAM 6-decoder eval & T-cell-stratified Delta_leak (0 GPU CUs; default 6 decoders: tisch, tisch_mean_global, tisch_prior_only, tahoe_mean_global, tahoe_prior_only, lusc_bulk)
 colab new -s t3-eval --high-mem && colab drivemount -s t3-eval
 colab upload -s t3-eval .env /content/.env
-colab exec -s t3-eval -c "PYTHONUNBUFFERED=1 python /content/cellgemma-lusc-bench/scripts/run_tier3_clinical.py --phase eval --tier3-dir /content/drive/MyDrive/cellgemma-lusc-bench/tier3/processed --out-dir /content/drive/MyDrive/cellgemma-lusc-bench/results/tier3_clinical --decoders tisch mean_global lusc_bulk --lusc-bulk-decoder-dir /content/drive/MyDrive/cellgemma-lusc-bench/results/decoders/lusc_bulk --seed 42" --timeout 0
+colab exec -s t3-eval -c "PYTHONUNBUFFERED=1 python /content/cellgemma-lusc-bench/scripts/run_tier3_clinical.py --phase eval --tier3-dir /content/drive/MyDrive/cellgemma-lusc-bench/tier3/processed --out-dir /content/drive/MyDrive/cellgemma-lusc-bench/results/tier3_clinical --lusc-bulk-decoder-dir /content/drive/MyDrive/cellgemma-lusc-bench/results/decoders/lusc_bulk --seed 42" --timeout 0
 colab stop -s t3-eval
 ```
 
