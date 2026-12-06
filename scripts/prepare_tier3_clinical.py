@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Week 5 Phase A (Colab CPU High-RAM / local): Tier 3 clinical cohort prep & Gate 5 QC CLI."""
+"""Tier 3 Phase A (Colab CPU High-RAM / local): Tier 3 clinical cohort prep & Gate 5 QC CLI."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _load_tisch_vocab(vocab_path: Path | None) -> list[str] | None:
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build Phase A Tier 3 clinical prep CLI parser (contract shared with Notebook 06)."""
     parser = argparse.ArgumentParser(
-        description="Prepare Week 5 Tier 3 clinical LUSC cohorts, prompts JSONL, and Gate 5 QC."
+        description="Prepare Tier 3 clinical LUSC cohorts, prompts JSONL, and Gate 5 QC."
     )
     parser.add_argument(
         "--raw-dir",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Week 4 (Colab CPU High-RAM — 0 GPU CUs): Assay-Calibrated LUSC Bulk ExpressionDecoder.
+"""Tier 2 Bulk Calibration (Colab CPU High-RAM — 0 GPU CUs): Assay-Calibrated LUSC Bulk ExpressionDecoder.
 
-Consumes saved Week 3 Stage 1 JSONL checkpoints + `tier2_lusc_contrasts.npz` (+ optional Week 3
+Consumes saved Tier 2 Stage 1 JSONL checkpoints + `tier2_lusc_contrasts.npz` (+ optional Tier 2
 pretrained 6-decoder sweep & B1-B5 baseline CSVs from Drive) and executes with ZERO GPU CUs:
 1. Strictly leakage-free nested LOSO and LOCO CV over `alpha in {1, 5, 10, 25, 50}` with hard
    zero-leakage assertions and strict isolation/exclusion of quarantined `GSE92742` `HCC15` L1000.
@@ -11,8 +11,8 @@ pretrained 6-decoder sweep & B1-B5 baseline CSVs from Drive) and executes with Z
    calibration (`global_scalar_affine`, `per_gene_ridge`, `pretrained_residual_decoder`), and
    isolated evaluation on quarantined `HCC15` L1000 if present.
 4. Full Paper #3 §3.2 evaluation, calibration diagnostics, paired Wilcoxon + BH-FDR & Cliff's
-   delta vs best naive pretrained decoder & Week 3 baselines (B1-B5), and Gate 4 verdict summary.
-5. Full-Tier-2-fitted LUSC Bulk `ExpressionDecoder` atomic artifact export ready for Week 5 Tier 3.
+   delta vs best naive pretrained decoder & Tier 2 baselines (B1-B5), and Gate 4 verdict summary.
+5. Full-Tier-2-fitted LUSC Bulk `ExpressionDecoder` atomic artifact export ready for Tier 3.
 """
 
 from __future__ import annotations
@@ -84,29 +84,48 @@ from cellgemma_lusc.evaluation.benchmark_eval import (  # noqa: E402
 )
 
 DEFAULT_TIER2_SUBDIR = "tier2"
-DEFAULT_WEEK4_SUBDIR = "results/week4_lusc_decoder"
+DEFAULT_DECODER_OUT_SUBDIR = "results/week4_lusc_decoder"
 DEFAULT_MODEL_ID = "google/cellgemma-e4b"
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    return default if raw is None or not raw.strip() else int(raw)
+def _env_str(names: str | Sequence[str], default: str) -> str:
+    keys = (names,) if isinstance(names, str) else tuple(names)
+    for name in keys:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return raw
+    return default
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    return default if raw is None or not raw.strip() else float(raw)
+def _env_int(names: str | Sequence[str], default: int) -> int:
+    keys = (names,) if isinstance(names, str) else tuple(names)
+    for name in keys:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return int(raw)
+    return default
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return bool(default)
-    val = raw.strip().lower()
-    if val in ("1", "true", "yes", "on"):
-        return True
-    if val in ("0", "false", "no", "off"):
-        return False
+def _env_float(names: str | Sequence[str], default: float) -> float:
+    keys = (names,) if isinstance(names, str) else tuple(names)
+    for name in keys:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return float(raw)
+    return default
+
+
+def _env_bool(names: str | Sequence[str], default: bool) -> bool:
+    keys = (names,) if isinstance(names, str) else tuple(names)
+    for name in keys:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        val = raw.strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+        if val in ("0", "false", "no", "off"):
+            return False
     return bool(default)
 
 
@@ -119,13 +138,13 @@ def _parse_float_csv(raw: str) -> tuple[float, ...]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Create Week 4 LUSC Bulk ExpressionDecoder CLI argument parser."""
+    """Create Tier 2 LUSC Bulk ExpressionDecoder CLI argument parser."""
     parser = argparse.ArgumentParser(
-        description="Run Week 4 assay-calibrated LUSC Bulk ExpressionDecoder nested LOSO/LOCO CV."
+        description="Run Tier 2 assay-calibrated LUSC Bulk ExpressionDecoder nested LOSO/LOCO CV."
     )
     parser.add_argument("--drive-root", default=os.environ.get("DRIVE_ROOT", DEFAULT_DRIVE_ROOT))
     parser.add_argument("--tier2-dir", default=os.environ.get("TIER2_OUT_DIR", ""))
-    parser.add_argument("--output-dir", default=os.environ.get("WEEK4_OUT_DIR", ""))
+    parser.add_argument("--output-dir", default=_env_str(("TIER2_DECODER_OUT_DIR", "WEEK4_OUT_DIR"), ""))
     parser.add_argument(
         "--hf-cache-dir", default=os.environ.get("HF_CACHE_DIR", DEFAULT_EPHEMERAL_HF_CACHE)
     )
@@ -162,103 +181,104 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pretrained-sweep-csv",
-        default=os.environ.get("WEEK3_PRETRAINED_SWEEP_CSV", ""),
-        help="Optional Week 3 pretrained 6-decoder sweep CSV (default: <drive>/results/metrics/tier2_pretrained_decoder_sweep.csv).",
+        default=_env_str(("TIER2_PRETRAINED_SWEEP_CSV", "WEEK3_PRETRAINED_SWEEP_CSV"), ""),
+        help="Optional Tier 2 pretrained 6-decoder sweep CSV (default: <drive>/results/metrics/tier2_pretrained_decoder_sweep.csv).",
     )
     parser.add_argument(
         "--baselines-csv",
-        default=os.environ.get("WEEK3_BASELINES_CSV", ""),
-        help="Optional Week 3 B1-B5 baselines CSV (default: <drive>/results/metrics/tier2_baselines_per_contrast.csv).",
+        default=_env_str(("TIER2_BASELINES_CSV", "WEEK3_BASELINES_CSV"), ""),
+        help="Optional Tier 2 B1-B5 baselines CSV (default: <drive>/results/metrics/tier2_baselines_per_contrast.csv).",
     )
     parser.add_argument(
         "--sweep-pretrained-if-missing",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK4_SWEEP_PRETRAINED_IF_MISSING", True),
-        help="If Week 3 pretrained sweep CSV is absent, compute it directly from HF decoders.",
+        default=_env_bool(("TIER2_DECODER_SWEEP_PRETRAINED_IF_MISSING", "WEEK4_SWEEP_PRETRAINED_IF_MISSING"), True),
+        help="If Tier 2 pretrained sweep CSV is absent, compute it directly from HF decoders.",
     )
     parser.add_argument(
         "--alpha-grid",
-        default=os.environ.get(
-            "WEEK4_ALPHA_GRID", ",".join(f"{a:g}" for a in DEFAULT_ALPHA_GRID)
+        default=_env_str(
+            ("TIER2_DECODER_ALPHA_GRID", "WEEK4_ALPHA_GRID"),
+            ",".join(f"{a:g}" for a in DEFAULT_ALPHA_GRID),
         ),
         help="Comma-separated asymmetric penalty alpha grid (default: 1,5,10,25,50).",
     )
     parser.add_argument(
         "--scaling-view",
-        default=os.environ.get("WEEK4_SCALING_VIEW", "raw_log2cpm"),
+        default=_env_str(("TIER2_DECODER_SCALING_VIEW", "WEEK4_SCALING_VIEW"), "raw_log2cpm"),
         choices=("raw_log2cpm", "log1p_cp10k", "tahoe_depth_S1543", "replogle_depth_S12142"),
     )
     parser.add_argument(
         "--prior-mode",
-        default=os.environ.get("WEEK4_PRIOR_MODE", "mean_global"),
+        default=_env_str(("TIER2_DECODER_PRIOR_MODE", "WEEK4_PRIOR_MODE"), "mean_global"),
         choices=("mean_global", "no_prior", "mean_pert"),
     )
     parser.add_argument(
         "--selection-metric",
-        default=os.environ.get("WEEK4_SELECTION_METRIC", "top50_deg_r2"),
+        default=_env_str(("TIER2_DECODER_SELECTION_METRIC", "WEEK4_SELECTION_METRIC"), "top50_deg_r2"),
         choices=("top50_deg_r2", "deg_mae", "pearson_delta", "calibration_error"),
     )
-    parser.add_argument("--lr", type=float, default=_env_float("WEEK4_LR", 1e-3))
-    parser.add_argument("--batch-size", type=int, default=_env_int("WEEK4_BATCH_SIZE", 4096))
-    parser.add_argument("--max-epochs", type=int, default=_env_int("WEEK4_MAX_EPOCHS", 5))
+    parser.add_argument("--lr", type=float, default=_env_float(("TIER2_DECODER_LR", "WEEK4_LR"), 1e-3))
+    parser.add_argument("--batch-size", type=int, default=_env_int(("TIER2_DECODER_BATCH_SIZE", "WEEK4_BATCH_SIZE"), 4096))
+    parser.add_argument("--max-epochs", type=int, default=_env_int(("TIER2_DECODER_MAX_EPOCHS", "WEEK4_MAX_EPOCHS"), 5))
     parser.add_argument(
         "--early-stopping-patience",
         type=int,
-        default=_env_int("WEEK4_EARLY_STOPPING_PATIENCE", 2),
+        default=_env_int(("TIER2_DECODER_EARLY_STOPPING_PATIENCE", "WEEK4_EARLY_STOPPING_PATIENCE"), 2),
     )
     parser.add_argument(
         "--inner-max-folds",
         type=int,
-        default=_env_int("WEEK4_INNER_MAX_FOLDS", 5),
+        default=_env_int(("TIER2_DECODER_INNER_MAX_FOLDS", "WEEK4_INNER_MAX_FOLDS"), 5),
         help="Max inner CV folds per outer fold (0 = exhaustive inner LOO).",
     )
     parser.add_argument(
         "--inner-max-repeats",
         type=int,
-        default=_env_int("WEEK4_INNER_MAX_REPEATS", 3),
+        default=_env_int(("TIER2_DECODER_INNER_MAX_REPEATS", "WEEK4_INNER_MAX_REPEATS"), 3),
         help="Max Stage 1 repeats per contrast inside inner CV (0 = all repeats).",
     )
     parser.add_argument(
         "--loso-exclude-same-cell-line",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK4_LOSO_EXCLUDE_SAME_CELL_LINE", True),
+        default=_env_bool(("TIER2_DECODER_LOSO_EXCLUDE_SAME_CELL_LINE", "WEEK4_LOSO_EXCLUDE_SAME_CELL_LINE"), True),
     )
     parser.add_argument(
         "--loco-exclude-same-study",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK4_LOCO_EXCLUDE_SAME_STUDY", True),
+        default=_env_bool(("TIER2_DECODER_LOCO_EXCLUDE_SAME_STUDY", "WEEK4_LOCO_EXCLUDE_SAME_STUDY"), True),
     )
     parser.add_argument(
         "--run-alpha-sweep",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK4_RUN_ALPHA_SWEEP", True),
+        default=_env_bool(("TIER2_DECODER_RUN_ALPHA_SWEEP", "WEEK4_RUN_ALPHA_SWEEP"), True),
         help="Run diagnostic fixed-alpha outer CV sweep across alpha_grid (Figure 3b).",
     )
     parser.add_argument(
         "--run-ablations",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK4_RUN_ABLATIONS", True),
+        default=_env_bool(("TIER2_DECODER_RUN_ABLATIONS", "WEEK4_RUN_ABLATIONS"), True),
         help="Run secondary scaling-view, prior-mode, exposure-bias, and post-hoc calibration ablations.",
     )
     parser.add_argument(
         "--run-gsea",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK4_RUN_GSEA", False),
+        default=_env_bool(("TIER2_DECODER_RUN_GSEA", "WEEK4_RUN_GSEA"), False),
         help="Run Hallmark & Reactome preranked GSEA (requires gseapy).",
     )
     parser.add_argument(
         "--only-refresh-ground-truth-ranked",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK4_ONLY_REFRESH_GT_RANKED", False),
+        default=_env_bool(("TIER2_DECODER_ONLY_REFRESH_GT_RANKED", "WEEK4_ONLY_REFRESH_GT_RANKED"), False),
         help=(
             "Opt-in fast refresh: preserve existing LOSO/LOCO OOF predictions, alpha sweep, "
             "other ablations, and exported full-Tier-2 artifact on Drive; recompute ONLY "
             "ablation_lusc_bulk_loso__ground_truth_ranked and regenerate Gate 4 tables."
         ),
     )
-    parser.add_argument("--n-boot", type=int, default=_env_int("WEEK4_N_BOOT", DEFAULT_BOOTSTRAP_N))
+    parser.add_argument("--n-boot", type=int, default=_env_int(("TIER2_DECODER_N_BOOT", "WEEK4_N_BOOT"), DEFAULT_BOOTSTRAP_N))
     parser.add_argument("--seed", type=int, default=_env_int("SEED", 42))
-    parser.add_argument("--device", default=os.environ.get("WEEK4_DEVICE", "cpu"))
+    parser.add_argument("--device", default=_env_str(("TIER2_DECODER_DEVICE", "WEEK4_DEVICE"), "cpu"))
     parser.add_argument("--auto-unassign", action="store_true")
     return parser
 
@@ -281,8 +301,8 @@ def _load_optional_csv_rows(path: Path) -> list[dict[str, Any]]:
     return df.to_dict(orient="records")
 
 
-def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute full Week 4 LUSC Bulk ExpressionDecoder pipeline on CPU and save atomically."""
+def run_tier2_lusc_bulk_decoder(args: argparse.Namespace) -> dict[str, Any]:
+    """Execute full Tier 2 LUSC Bulk ExpressionDecoder pipeline on CPU and save atomically."""
     secret_sources = load_colab_secrets(("GITHUB_TOKEN", "HF_TOKEN"), env_path=args.env_file)
     print(f"[secrets] sources={secret_sources}", flush=True)
 
@@ -305,13 +325,13 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     out_dir = (
         Path(args.output_dir)
         if str(args.output_dir).strip()
-        else paths.drive_root / DEFAULT_WEEK4_SUBDIR
+        else paths.drive_root / DEFAULT_DECODER_OUT_SUBDIR
     )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bundle = load_tier2_bundle(tier2_dir)
     print(
-        f"[week4] Loaded Tier 2 bundle: {len(bundle.contrasts)} contrasts x "
+        f"[tier2-decoder] Loaded Tier 2 bundle: {len(bundle.contrasts)} contrasts x "
         f"{len(bundle.genes):,} genes from {tier2_dir}",
         flush=True,
     )
@@ -324,7 +344,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     if not ckpt_path.is_file():
         raise FileNotFoundError(
             f"Stage 1 JSONL checkpoint not found at {ckpt_path}. "
-            "Run Week 3 Phase A (`notebooks/04_tier2_inference_and_baselines.ipynb`) first."
+            "Run Tier 2 Phase A (`notebooks/04_tier2_inference_and_baselines.ipynb`) first."
         )
 
     alpha_grid = _parse_float_csv(args.alpha_grid)
@@ -371,7 +391,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
             ]
             if not other_ab_df.empty:
                 print(
-                    "[week4] --only-refresh-ground-truth-ranked active: reusing saved LOSO/LOCO "
+                    "[tier2-decoder] --only-refresh-ground-truth-ranked active: reusing saved LOSO/LOCO "
                     f"OOF NPZs and {len(other_ab_df)} existing non-gt_ranked ablation rows; "
                     "recomputing ablation_lusc_bulk_loso__ground_truth_ranked only.",
                     flush=True,
@@ -484,7 +504,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 atomic_write_json(summary_path_ref, prior_summary)
                 print(
-                    f"[week4] Fast ground_truth_ranked refresh done | "
+                    f"[tier2-decoder] Fast ground_truth_ranked refresh done | "
                     f"Gate 4 verdict={prior_summary['gate4_verdict']} | summary -> {summary_path_ref}",
                     flush=True,
                 )
@@ -494,14 +514,14 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
                     unassign_colab_runtime(enabled=True, delay_seconds=5.0)
                 return prior_summary
         print(
-            "[week4] --only-refresh-ground-truth-ranked requested, but prior Week 4 Drive "
-            "outputs are incomplete; running full Week 4 pipeline.",
+            "[tier2-decoder] --only-refresh-ground-truth-ranked requested, but prior Tier 2 decoder Drive "
+            "outputs are incomplete; running full Tier 2 LUSC bulk decoder pipeline.",
             flush=True,
         )
 
     # 1. Primary strictly leakage-free nested LOSO & LOCO CV
     print(
-        f"[week4] Running nested LOSO CV (alpha_grid={alpha_grid}, "
+        f"[tier2-decoder] Running nested LOSO CV (alpha_grid={alpha_grid}, "
         f"exclude_same_cell_line={primary_cfg.loso_exclude_same_cell_line})...",
         flush=True,
     )
@@ -516,7 +536,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     loso_files = save_nested_cv_outputs(loso_res, out_dir, prefix="lusc_bulk_loso")
 
     print(
-        f"[week4] Running nested LOCO CV (alpha_grid={alpha_grid}, "
+        f"[tier2-decoder] Running nested LOCO CV (alpha_grid={alpha_grid}, "
         f"exclude_same_study={primary_cfg.loco_exclude_same_study})...",
         flush=True,
     )
@@ -545,7 +565,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     # 2. Diagnostic fixed-alpha sweep (Figure 3b: alpha in {1, 5, 10, 25, 50})
     alpha_sweep_rows: list[dict[str, Any]] = []
     if args.run_alpha_sweep:
-        print("[week4] Running diagnostic fixed-alpha sweep (LOSO & LOCO)...", flush=True)
+        print("[tier2-decoder] Running diagnostic fixed-alpha sweep (LOSO & LOCO)...", flush=True)
         for sch in ("loso", "loco"):
             _, rows_a = run_alpha_grid_diagnostic_cv(
                 bundle,
@@ -557,7 +577,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
             alpha_sweep_rows.extend(rows_a)
         atomic_write_csv(out_dir / "week4_alpha_sweep_summary.csv", alpha_sweep_rows)
 
-    # 3. Load Week 3 naive pretrained sweep & B1-B5 baselines (or run sweep if missing)
+    # 3. Load Tier 2 naive pretrained sweep & B1-B5 baselines (or run sweep if missing)
     sweep_csv = (
         Path(args.pretrained_sweep_csv)
         if str(args.pretrained_sweep_csv).strip()
@@ -574,7 +594,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     pretrained_runs_cache: dict[tuple[str, str], Any] = {}
     if not pretrained_rows and args.sweep_pretrained_if_missing:
         print(
-            "[week4] Week 3 pretrained sweep CSV absent; computing 6-decoder sweep on CPU...",
+            "[tier2-decoder] Tier 2 pretrained sweep CSV absent; computing 6-decoder sweep on CPU...",
             flush=True,
         )
         sweep = sweep_pretrained_decoders(
@@ -614,7 +634,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     ablation_rows: list[dict[str, Any]] = []
     ablation_metadata: dict[str, Any] = {}
     if args.run_ablations:
-        print("[week4] Running secondary ablations under strict LOSO CV...", flush=True)
+        print("[tier2-decoder] Running secondary ablations under strict LOSO CV...", flush=True)
 
         # 4a. Scaling-view ablations
         for alt_view in ("tahoe_depth_S1543", "replogle_depth_S12142"):
@@ -771,8 +791,8 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     )
     gate4_json = atomic_write_json(out_dir / "week4_gate4_verdict.json", gate4_out["gate4_verdict"])
 
-    # 6. Full-Tier-2-fitted LUSC Bulk ExpressionDecoder artifact (ready for Week 5 Tier 3)
-    print("[week4] Fitting full-Tier-2 LUSC Bulk ExpressionDecoder artifact...", flush=True)
+    # 6. Full-Tier-2-fitted LUSC Bulk ExpressionDecoder artifact (ready for Tier 3)
+    print("[tier2-decoder] Fitting full-Tier-2 LUSC Bulk ExpressionDecoder artifact...", flush=True)
     artifact = fit_full_tier2_lusc_bulk_decoder(
         bundle,
         ckpt_path,
@@ -793,7 +813,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
         else paths.predictions_dir / "tier2_hcc15_l1000_audit_vllm_bf16.jsonl"
     )
     if hcc15_npz.is_file() and hcc15_ckpt.is_file():
-        print("[week4] Evaluating quarantined HCC15 L1000 audit arm in strict isolation...", flush=True)
+        print("[tier2-decoder] Evaluating quarantined HCC15 L1000 audit arm in strict isolation...", flush=True)
         l1000_bundle = load_l1000_hcc15_audit_bundle(hcc15_npz)
         hcc15_ctrl = next(
             (
@@ -840,7 +860,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
         "full_refit_artifact": {
             "selected_alpha": artifact.selected_alpha,
             "parameter_counts": artifact.metadata["parameter_counts"],
-            "week4_dir": str(artifact_paths_out["dir"]),
+            "out_dir": str(artifact_paths_out["dir"]),
             "decoders_dir": str(artifact_paths_dec["dir"]),
         },
         "gate4_verdict": gate4_out["gate4_verdict"]["verdict"],
@@ -857,7 +877,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
     }
     summary_path = atomic_write_json(out_dir / "week4_lusc_decoder_summary.json", summary)
     print(
-        f"[week4] Done | Gate 4 verdict={summary['gate4_verdict']} | "
+        f"[tier2-decoder] Done | Gate 4 verdict={summary['gate4_verdict']} | "
         f"full-refit alpha={artifact.selected_alpha:g} | summary -> {summary_path}",
         flush=True,
     )
@@ -872,7 +892,7 @@ def run_week4_lusc_decoder(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args, _ = parser.parse_known_args(argv)
-    run_week4_lusc_decoder(args)
+    run_tier2_lusc_bulk_decoder(args)
     return 0
 
 

@@ -1,4 +1,4 @@
-"""Offline unit tests for Week 5 Tier 3 clinical cohorts, prompts, multi-decoder eval, and CLI."""
+"""Offline unit tests for Tier 3 clinical cohorts, prompts, multi-decoder eval, and CLI."""
 
 from __future__ import annotations
 

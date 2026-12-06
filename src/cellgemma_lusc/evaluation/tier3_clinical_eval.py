@@ -1,4 +1,4 @@
-"""Week 5 Tier 3 clinical multi-decoder evaluation and T-cell-stratified Delta_leak audit."""
+"""Tier 3 clinical multi-decoder evaluation and T-cell-stratified Delta_leak audit."""
 
 from __future__ import annotations
 
@@ -158,7 +158,7 @@ def load_optional_lusc_bulk_decoder(
     *,
     device: str = "cpu",
 ) -> ExpressionDecoder | None:
-    """Load the Week 4 safetensors `ExpressionDecoder` if present, else return `None` cleanly."""
+    """Load the Tier 2 calibrated safetensors `ExpressionDecoder` if present, else return `None` cleanly."""
     if checkpoint_dir_or_path is None:
         return None
     target = Path(checkpoint_dir_or_path)

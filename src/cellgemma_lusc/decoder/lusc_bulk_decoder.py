@@ -1,6 +1,6 @@
 """Assay-calibrated LUSC Bulk `ExpressionDecoder` with leakage-free nested LOSO/LOCO CV.
 
-Implements Paper #3 Week 4 & Plan §1.4 / §3.2:
+Implements Paper #3 Tier 2 bulk calibration & Plan §1.4 / §3.2:
 - Exact CellGemma Stage 2 `ExpressionDecoder` (12-dim gene features + baseline -> 3x32 ReLU MLP
   with BatchNorm1d(13) & Eq. M.9 non-negative soft-clamp; 2,593 Linear / 2,619 trainable params),
   trained under asymmetric MSE loss L_recon(alpha) (Eq. M.10).
@@ -16,8 +16,8 @@ Implements Paper #3 Week 4 & Plan §1.4 / §3.2:
   (`global_scalar_affine`, `per_gene_ridge`, `pretrained_residual_decoder`), and isolated
   evaluation on quarantined `HCC15` L1000.
 - Full §3.2 evaluation (`benchmark_eval.py`), calibration diagnostics, paired Wilcoxon + BH-FDR
-  and Cliff's delta vs best naive pretrained decoder & Week 3 baselines (B1-B5), explicit Gate 4
-  verdict summary, and atomic `.npz`/`.json`/`.safetensors` serialization ready for Week 5 Tier 3.
+  and Cliff's delta vs best naive pretrained decoder & Tier 2 baselines (B1-B5), explicit Gate 4
+  verdict summary, and atomic `.npz`/`.json`/`.safetensors` serialization ready for Tier 3.
 """
 
 from __future__ import annotations
@@ -318,7 +318,7 @@ class NestedLUSCBulkCVResult:
 
 @dataclass
 class LUSCBulkDecoderArtifact:
-    """Full-Tier-2-fitted LUSC Bulk `ExpressionDecoder` ready for Week 5 Tier 3 transfer."""
+    """Full-Tier-2-fitted LUSC Bulk `ExpressionDecoder` ready for Tier 3 transfer."""
 
     decoder: ExpressionDecoder
     mean_delta_global: dict[str, float]
@@ -1565,7 +1565,7 @@ def fit_full_tier2_lusc_bulk_decoder(
 ) -> LUSCBulkDecoderArtifact:
     """Fit the final LUSC Bulk `ExpressionDecoder` on all non-quarantined Tier 2 contrasts.
 
-    Ready for Week 5 Tier 3 clinical LUSC transfer and Hugging Face release.
+    Ready for Tier 3 clinical LUSC transfer and Hugging Face release.
     If `selected_alpha` is omitted, chooses the modal (tie-broken by median) alpha from
     `nested_cv_results`, or runs inner LOSO CV over `bundle` to select alpha cleanly.
     """
@@ -1676,7 +1676,7 @@ def fit_full_tier2_lusc_bulk_decoder(
         "training_accessions": sorted({a.record.accession for a in aligned}),
         "training_cell_lines": sorted({a.record.cell_line for a in aligned}),
         "quarantined_data_excluded": True,
-        "ready_for_week5_tier3_transfer": True,
+        "ready_for_tier3_transfer": True,
     }
     if extra_metadata:
         meta.update(dict(extra_metadata))
@@ -2036,12 +2036,12 @@ def evaluate_gate4_lusc_bulk_decoder(
                 for m in ("pearson_delta", "top50_deg_r2", "deg_mae", "calibration_slope")
             }
 
-        # Also log paired stats against Week 3 baselines (B1-B5) if present
+        # Also log paired stats against Tier 2 baselines (B1-B5) if present
         baseline_names = sorted(
             m for m in available_methods if m.startswith(("B1_", "B2_", "B3_", "B4_", "B5_"))
         )
         if baseline_names:
-            check["paired_stats_vs_week3_baselines"] = {
+            check["paired_stats_vs_tier2_baselines"] = {
                 b_name: {
                     m: _lookup_paired(cal_method, b_name, m, eval_st)
                     for m in ("pearson_delta", "top50_deg_r2", "deg_mae")
@@ -2299,7 +2299,7 @@ def reconstruct_with_lusc_artifact(
     apply_truncation_clamp: bool = False,
     device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Drop-in `reconstruct_lusc()` wrapper for Week 5 Tier 3 transfer & inference."""
+    """Drop-in `reconstruct_lusc()` wrapper for Tier 3 transfer & inference."""
     builder_pm = normalize_prior_mode(artifact.config.prior_mode)
     ctrl = np.maximum(np.asarray(ctrl_expr, dtype=np.float32).ravel(), 0.0)
     if ctrl.shape[0] != len(artifact.genes):

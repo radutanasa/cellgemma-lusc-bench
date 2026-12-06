@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Week 3 Phase A (Colab L4 GPU): Resumable Stage 1 vLLM inference for Tier 2 unseen LUSC contrasts.
+"""Tier 2 Phase A (Colab L4 GPU): Resumable Stage 1 vLLM inference for Tier 2 unseen LUSC contrasts.
 
 Loads `tier2_lusc_contrasts.npz` (and optional quarantined `tier2_l1000_hcc15_audit.npz`),
 constructs exact Table M.2 prompts across every Tier 2 modality (single drugs, drug combos,
@@ -90,9 +90,9 @@ def _parse_csv_list(raw: str) -> list[str]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Create Week 3 Phase A Tier 2 Stage 1 inference CLI parser."""
+    """Create Tier 2 Phase A Stage 1 inference CLI parser."""
     parser = argparse.ArgumentParser(
-        description="Run Week 3 Phase A Stage 1 vLLM inference on Tier 2 unseen LUSC contrasts."
+        description="Run Tier 2 Phase A Stage 1 vLLM inference on Tier 2 unseen LUSC contrasts."
     )
     parser.add_argument(
         "--drive-root",

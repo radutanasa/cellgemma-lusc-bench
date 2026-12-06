@@ -1,20 +1,20 @@
-"""Unit tests for scripts/run_week1_smoke.py CLI argument parsing and env-var defaults."""
+"""Unit tests for scripts/run_tier1_smoke.py CLI argument parsing and env-var defaults."""
 
 import importlib.util
 from pathlib import Path
 
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_week1_smoke.py"
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_tier1_smoke.py"
 
 
 def _load_script_module():
-    spec = importlib.util.spec_from_file_location("run_week1_smoke", SCRIPT_PATH)
+    spec = importlib.util.spec_from_file_location("run_tier1_smoke", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-def test_run_week1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
+def test_run_tier1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
     monkeypatch.delenv("TOP_N_DRUGS", raising=False)
     monkeypatch.delenv("PARITY_N_DRUGS", raising=False)
     monkeypatch.delenv("VLLM_ENFORCE_EAGER", raising=False)
@@ -58,7 +58,7 @@ def test_run_week1_smoke_arg_parser_defaults_and_overrides(monkeypatch):
     assert args_custom.auto_unassign is True
 
 
-def test_run_week1_smoke_env_var_fallbacks(monkeypatch):
+def test_run_tier1_smoke_env_var_fallbacks(monkeypatch):
     monkeypatch.setenv("TOP_N_DRUGS", "15")
     monkeypatch.setenv("PARITY_N_DRUGS", "7")
     monkeypatch.setenv("DRIVE_ROOT", "/tmp/custom_drive")

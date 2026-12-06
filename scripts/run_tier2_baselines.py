@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Week 3 Phase B (Colab CPU High-RAM or T4): Naive 6-Decoder Sweep, Baselines B1-B5 & Stats.
+"""Tier 2 Phase B (Colab CPU High-RAM or T4): Naive 6-Decoder Sweep, Baselines B1-B5 & Stats.
 
 Executes with ZERO new LLM calls:
 1. Naive 6-decoder pretrained sweep (`tahoe`, `l1000`, `k562`, `rpe1`, `norman`, `parse`)
@@ -115,20 +115,35 @@ def _atomic_write_csv(df: pd.DataFrame, target: Path) -> None:
     os.replace(tmp_path, target)
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    return default if raw is None or not raw.strip() else int(raw)
+def _env_str(names: str | Sequence[str], default: str) -> str:
+    keys = (names,) if isinstance(names, str) else tuple(names)
+    for name in keys:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return raw
+    return default
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return bool(default)
-    val = raw.strip().lower()
-    if val in ("1", "true", "yes", "on"):
-        return True
-    if val in ("0", "false", "no", "off"):
-        return False
+def _env_int(names: str | Sequence[str], default: int) -> int:
+    keys = (names,) if isinstance(names, str) else tuple(names)
+    for name in keys:
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return int(raw)
+    return default
+
+
+def _env_bool(names: str | Sequence[str], default: bool) -> bool:
+    keys = (names,) if isinstance(names, str) else tuple(names)
+    for name in keys:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        val = raw.strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+        if val in ("0", "false", "no", "off"):
+            return False
     return bool(default)
 
 
@@ -137,9 +152,9 @@ def _parse_csv(raw: str) -> list[str]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Create Week 3 Phase B sweep + baselines + publication evaluation CLI parser."""
+    """Create Tier 2 Phase B sweep + baselines + publication evaluation CLI parser."""
     parser = argparse.ArgumentParser(
-        description="Run Week 3 Phase B naive 6-decoder sweep, B1-B5 baselines, and publication eval."
+        description="Run Tier 2 Phase B naive 6-decoder sweep, B1-B5 baselines, and publication eval."
     )
     parser.add_argument("--drive-root", default=os.environ.get("DRIVE_ROOT", DEFAULT_DRIVE_ROOT))
     parser.add_argument("--tier2-dir", default=os.environ.get("TIER2_OUT_DIR", ""))
@@ -187,19 +202,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-tier1-gate3",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK3_RUN_TIER1_GATE3", True),
+        default=_env_bool(("TIER2_RUN_TIER1_GATE3", "WEEK3_RUN_TIER1_GATE3"), True),
         help="Evaluate B1-B5 on Tier 1 SW 900 bundle (if present) for Gate 3 parity check.",
     )
     parser.add_argument(
         "--run-gsea",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK3_RUN_GSEA", False),
+        default=_env_bool(("TIER2_RUN_GSEA", "WEEK3_RUN_GSEA"), False),
         help="Run Hallmark & Reactome preranked GSEA (requires gseapy or local GMT).",
     )
     parser.add_argument(
         "--reuse-pretrained-sweep",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK3_REUSE_PRETRAINED_SWEEP", False),
+        default=_env_bool(("TIER2_REUSE_PRETRAINED_SWEEP", "WEEK3_REUSE_PRETRAINED_SWEEP"), False),
         help=(
             "Opt-in: reuse existing tier2_pretrained_decoder_sweep.csv from Drive (B5-independent) "
             "while still recomputing and overwriting B1-B5 baselines, stratum summary, and paired stats."
@@ -208,16 +223,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--only-refresh-b5",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WEEK3_ONLY_REFRESH_B5", False),
+        default=_env_bool(("TIER2_ONLY_REFRESH_B5", "WEEK3_ONLY_REFRESH_B5"), False),
         help=(
             "Opt-in: keep existing B1-B4 rows in tier2_baselines_per_contrast.csv and recompute "
             "only B5_lincs_cmap + all downstream summary/paired-stats CSVs."
         ),
     )
-    parser.add_argument("--mlp-epochs", type=int, default=_env_int("WEEK3_MLP_EPOCHS", 100))
-    parser.add_argument("--mlp-hidden-dim", type=int, default=_env_int("WEEK3_MLP_HIDDEN_DIM", 1024))
-    parser.add_argument("--mlp-device", default=os.environ.get("WEEK3_MLP_DEVICE", "auto"))
-    parser.add_argument("--n-boot", type=int, default=_env_int("WEEK3_N_BOOT", DEFAULT_BOOTSTRAP_N))
+    parser.add_argument("--mlp-epochs", type=int, default=_env_int(("TIER2_MLP_EPOCHS", "WEEK3_MLP_EPOCHS"), 100))
+    parser.add_argument("--mlp-hidden-dim", type=int, default=_env_int(("TIER2_MLP_HIDDEN_DIM", "WEEK3_MLP_HIDDEN_DIM"), 1024))
+    parser.add_argument("--mlp-device", default=_env_str(("TIER2_MLP_DEVICE", "WEEK3_MLP_DEVICE"), "auto"))
+    parser.add_argument("--n-boot", type=int, default=_env_int(("TIER2_N_BOOT", "WEEK3_N_BOOT"), DEFAULT_BOOTSTRAP_N))
     parser.add_argument("--seed", type=int, default=_env_int("SEED", 42))
     parser.add_argument("--auto-unassign", action="store_true")
     return parser
@@ -325,7 +340,7 @@ def run_tier1_gate3_baselines(
     return gate3_report
 
 
-def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
+def run_tier2_baselines(args: argparse.Namespace) -> dict[str, Any]:
     """Run Phase B naive 6-decoder sweep, B1-B5 baselines, and publication statistics."""
     secret_sources = load_colab_secrets(("GITHUB_TOKEN", "HF_TOKEN"), env_path=args.env_file)
     print(f"[secrets] sources={secret_sources}", flush=True)
@@ -712,7 +727,7 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
         pd.DataFrame(paired_stats), paths.metrics_dir / "tier2_paired_stats_vs_baselines.csv"
     )
 
-    week3_summary = {
+    tier2_summary = {
         "n_tier2_contrasts": n_contrasts,
         "n_genes": n_genes,
         "reference_method": primary_ref,
@@ -733,21 +748,21 @@ def run_week3_baselines(args: argparse.Namespace) -> dict[str, Any]:
         },
     }
     (paths.metrics_dir / "tier2_week3_summary.json").write_text(
-        json.dumps(week3_summary, indent=2), encoding="utf-8"
+        json.dumps(tier2_summary, indent=2), encoding="utf-8"
     )
-    print(f"[week3] Saved publication benchmark outputs -> {paths.metrics_dir}", flush=True)
+    print(f"[tier2-baselines] Saved publication benchmark outputs -> {paths.metrics_dir}", flush=True)
 
     auto_unassign = bool(args.auto_unassign) or should_auto_unassign(default=False)
     if auto_unassign:
         print("[runtime] Auto-unassign enabled; releasing Colab runtime...", flush=True)
         unassign_colab_runtime(enabled=True, delay_seconds=5.0)
-    return week3_summary
+    return tier2_summary
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args, _ = parser.parse_known_args(argv)
-    run_week3_baselines(args)
+    run_tier2_baselines(args)
     return 0
 
 

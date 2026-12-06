@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Week 1 SW 900 (CVCL_1731) smoke test & Gate 1 CLI runner for Google Colab L4.
+"""Tier 1 SW 900 (CVCL_1731) smoke test & Gate 1 CLI runner for Google Colab L4.
 
-Runnable either via Google Colab CLI (`colab exec -s w1 -f scripts/run_week1_smoke.py --timeout 0`)
-or directly as a Python CLI (`python scripts/run_week1_smoke.py --parity-n-drugs 20`).
+Runnable either via Google Colab CLI (`colab exec -s t1-smoke -f scripts/run_tier1_smoke.py --timeout 0`)
+or directly as a Python CLI (`python scripts/run_tier1_smoke.py --parity-n-drugs 20`).
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ def _env_int(name: str, default: int) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create argument parser with environment-variable fallbacks for `colab exec -f`."""
     parser = argparse.ArgumentParser(
-        description="Run Week 1 Tahoe-100M SW 900 smoke test and Gate 1 parity evaluation."
+        description="Run Tier 1 Tahoe-100M SW 900 smoke test and Gate 1 parity evaluation."
     )
     parser.add_argument(
         "--model-id",
@@ -171,8 +171,8 @@ def _verify_gpu_ready() -> None:
         )
 
 
-def run_week1_smoke(args: argparse.Namespace) -> dict:
-    """Execute the complete Week 1 SW 900 smoke test and return the Gate 1 summary dict."""
+def run_tier1_smoke(args: argparse.Namespace) -> dict:
+    """Execute the complete Tier 1 SW 900 smoke test and return the Gate 1 summary dict."""
     import torch
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
@@ -473,7 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     # Ignore unknown kernel/IPython args when executed via `colab exec -f`
     args, _ = parser.parse_known_args(argv)
-    result = run_week1_smoke(args)
+    result = run_tier1_smoke(args)
     return 0 if result["passed"] else 1
 
 

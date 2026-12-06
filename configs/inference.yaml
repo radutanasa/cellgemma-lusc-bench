@@ -98,7 +98,7 @@ truncation_ablation:
   space_clamp_floor: 550
   apply_clamp_modes: [false, true]
 
-# Week 1 Gate 1 Go/No-Go Thresholds
+# Tier 1 Gate 1 Go/No-Go Thresholds
 gate1:
   parity_n_drugs_default: 3
   max_vllm_hf_pearson_diff: 0.015

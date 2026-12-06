@@ -12,6 +12,7 @@ def test_datasets_yaml_complete():
     cfg = yaml.safe_load((CONFIGS_DIR / "datasets.yaml").read_text(encoding="utf-8"))
     assert cfg["tier1"]["cell_line_id"] == "CVCL_1731"
     assert cfg["tier1"]["library_scale"] == 1543.0
+    assert cfg["tier1"]["smoke_top_n_drugs"] == 20
     assert cfg["tier1"]["strip_row0_cls_marker"] is True
     assert cfg["tier1"]["high_dose_plate_shard_ranges"] == {
         "plate3": [3240, 3388],
@@ -147,6 +148,21 @@ def test_tier3_datasets_yaml_audited_fixes():
     assert gse207["n_lusc_scrna_samples"] == 7
     assert gse207["n_lusc_scrna_cells"] == 46922
     assert gse207["overlap_status"] == "confirmed_unseen"
+    assert gse207["library_scale"] == 1543.0
+    assert gse207["compartments"] == [
+        "whole_tme",
+        "t_nk",
+        "b_plasma",
+        "myeloid",
+        "epithelial_tumor",
+        "stromal",
+    ]
+
+    # All Tier 3 cohorts align with TIER3_TARGET_SUM = 1543.0 and canonical compartment names
+    for acc in ("GSE243013", "GSE154826"):
+        assert cohorts[acc]["library_scale"] == 1543.0
+        assert cohorts[acc]["compartments"] == ["t_nk", "b_plasma", "myeloid"]
+    assert cohorts["GSE176021"]["library_scale"] == 1543.0
 
     # GSE243013: 151/180 clean anti-PD-1 + chemo LUSC, 7 chemo-only, 18 targeted excluded, GSE154826 baseline
     gse243 = cohorts["GSE243013"]

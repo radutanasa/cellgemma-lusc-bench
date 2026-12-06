@@ -23,7 +23,7 @@ tier1:
   pseudobulk_k: 20
   library_scale: 1543.0
   transform: "log1p"
-  week1_smoke_top_n_drugs: 20
+  smoke_top_n_drugs: 20
   full_tier1_top_n_drugs: 100
   pretrained_decoder: "tahoe"
   # Live-verified exact [start, end) shard index ranges in tahoebio/Tahoe-100M (3,388 shards total)
@@ -1050,9 +1050,9 @@ tier3:
       xlsx_footer_legend_rows: 4
       tisch_gene_overlap: 15199
       regimen_prompt: "Neoadjuvant anti-PD-1 (toripalimab/sintilimab) + carboplatin + gemcitabine"
-      compartments: ["malignant", "t_nk", "myeloid", "b_cell"]
+      compartments: ["whole_tme", "t_nk", "b_plasma", "myeloid", "epithelial_tumor", "stromal"]
       pseudobulk_k: 20
-      library_scale: 10000.0
+      library_scale: 1543.0
       pretrained_decoder: "tisch"
       has_bulk_pre_tx: true
       n_lusc_bulk_samples: 12
@@ -1105,7 +1105,7 @@ tier3:
           disposition: "excluded_from_primary"
       immune_only: true
       has_author_cell_annotations: true
-      compartments: ["t_nk", "b_cell", "myeloid"]
+      compartments: ["t_nk", "b_plasma", "myeloid"]
       matrix_orientation: "cells_by_genes_transposed"
       metadata_unknown_typo: "unknowm"
       tisch_gene_overlap: 18113
@@ -1118,7 +1118,7 @@ tier3:
         - "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE243nnn/GSE243013/suppl/GSE243013_genes.csv.gz"
       colab_preprocessing_note: "Skip GSE243013_RAW.tar (TCR-only). Stream 7.12 GB TRANSPOSED (1,254,749 cells x 31,831 genes, 2.01B nnz) counts.mtx.gz line-by-line on Colab High-RAM CPU (never scipy.io.mmread which OOMs at 65-90 GB), normalize 'unknowm'->'unknown', and save compact LUSC micro-pseudobulks/.h5ad to Google Drive."
       pseudobulk_k: 20
-      library_scale: 10000.0
+      library_scale: 1543.0
       pretrained_decoder: "tisch"
 
     - accession: "GSE154826"
@@ -1145,9 +1145,9 @@ tier3:
       has_author_cell_annotations: true
       tisch_gene_overlap: 17794
       duplicate_hgnc_symbols: 34
-      compartments: ["t_nk", "b_cell", "myeloid"]
+      compartments: ["t_nk", "b_plasma", "myeloid"]
       pseudobulk_k: 20
-      library_scale: 10000.0
+      library_scale: 1543.0
       pretrained_decoder: "tisch"
       ftp_suppl_base_url: "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE154nnn/GSE154826/suppl/"
       download_urls:
@@ -1183,7 +1183,7 @@ tier3:
       tisch_gene_overlap: 18274
       duplicate_hgnc_symbols: 24
       pseudobulk_k: 20
-      library_scale: 10000.0
+      library_scale: 1543.0
       pretrained_decoder: "tisch"
       regimen_prompt: "Neoadjuvant nivolumab (anti-PD-1)"
       download_urls:

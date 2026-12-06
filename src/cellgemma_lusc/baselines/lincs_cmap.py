@@ -401,7 +401,7 @@ def validate_b5_not_stale_zeros(
             raise ValueError(
                 f"Expected {method_name!r} rows in evaluation results (L1000 bundle is present), "
                 "but found 0 rows. Recompute Tier 2 baselines (Notebook 04 Cell 14 / "
-                "scripts/run_week3_baselines.py)."
+                "scripts/run_tier2_baselines.py)."
             )
         return
     chem_rows = [r for r in b5_rows if str(r.get("stratum", "")) not in _NON_CHEMICAL_STRATA]
@@ -420,5 +420,5 @@ def validate_b5_not_stale_zeros(
             "This indicates a stale tier2_baselines_per_contrast.csv or an empty L1000 bundle. "
             "Rebuild tier2_l1000_hcc15_audit.npz (Notebook 03 Stage 3 / run_tier2_geo_prep.py "
             "--stage l1000) and recompute B1-B5 baselines (Notebook 04 Cell 14 / "
-            "run_week3_baselines.py)."
+            "run_tier2_baselines.py)."
         )

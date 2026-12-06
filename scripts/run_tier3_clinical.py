@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Week 5 Tier 3 clinical CLI runner: Phase B vLLM inference and Phase C multi-decoder eval."""
+"""Tier 3 clinical CLI runner: Phase B vLLM inference and Phase C multi-decoder eval."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ _SEED_SUFFIX_RE = re.compile(r"__s\d+$")
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build Tier 3 inference/eval CLI parser (contract shared with Notebook 06)."""
-    parser = argparse.ArgumentParser(description="Run Week 5 Tier 3 clinical vLLM inference or multi-decoder eval.")
+    parser = argparse.ArgumentParser(description="Run Tier 3 clinical vLLM inference or multi-decoder eval.")
     parser.add_argument("--phase", choices=("inference", "eval"), required=True, help="Execution phase.")
     parser.add_argument("--tier3-dir", type=Path, default=Path("data/processed/tier3"), help="Prepared Tier 3 dir.")
     parser.add_argument("--out-dir", type=Path, default=Path("results/tier3_clinical"), help="Output results dir.")
@@ -67,7 +67,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-id", default=os.environ.get("CELLGEMMA_MODEL_ID", DEFAULT_MODEL_ID), help="HF model ID.")
     parser.add_argument("--cohorts", nargs="+", default=None, help="Optional cohort subset filter.")
     parser.add_argument("--decoders", nargs="+", default=["tisch", "mean_global", "lusc_bulk"], help="Eval decoders.")
-    parser.add_argument("--lusc-bulk-decoder-dir", type=Path, default=None, help="Optional Week 4 safetensors dir.")
+    parser.add_argument("--lusc-bulk-decoder-dir", type=Path, default=None, help="Optional Tier 2 calibrated safetensors dir.")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="Max generated tokens (default: 8192).")
     parser.add_argument("--temperature", type=float, default=0.7, help="Sampling temperature (default: 0.7).")
     parser.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling top-p (default: 1.0).")

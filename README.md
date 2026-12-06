@@ -52,20 +52,20 @@ cellgemma-lusc-bench/
 │   ├── baselines/                               # B1 Zero-Delta, B2 Mean-Shift, B3 Residual MLP, B4 Rhaister, B5 LINCS CMap
 │   └── evaluation/                              # Tier 1–3 metrics, cached GSEA, bootstrap CIs, Wilcoxon BH-FDR, Delta_leak
 ├── scripts/
-│   ├── run_week1_smoke.py                       # Tier 1 SW 900 Gate 1 smoke test (L4)
+│   ├── run_tier1_smoke.py                       # Tier 1 SW 900 Gate 1 smoke test (L4)
 │   ├── run_tier1_sw900.py                       # Tier 1 SW 900 100-drug prep (CPU) + inference (L4)
 │   ├── run_tier2_geo_prep.py                    # Tier 2 GEO + quarantined HCC15 L1000 prep (CPU High-RAM)
 │   ├── run_tier2_inference.py                   # Tier 2 Stage 1 vLLM inference (L4)
-│   ├── run_week3_baselines.py                   # Tier 2 6-decoder sweep, B1–B5 baselines & stats (CPU)
-│   ├── run_week4_lusc_decoder.py                # Tier 2 nested LOSO/LOCO LUSC bulk decoder calibration (CPU)
+│   ├── run_tier2_baselines.py                   # Tier 2 6-decoder sweep, B1–B5 baselines & stats (CPU)
+│   ├── run_tier2_lusc_bulk_decoder.py           # Tier 2 nested LOSO/LOCO LUSC bulk decoder calibration (CPU)
 │   ├── prepare_tier3_clinical.py                # Tier 3 Phase A prep, --rebuild-prompts-only & Gate 5 QC (CPU)
 │   └── run_tier3_clinical.py                    # Tier 3 Phase B vLLM inference (L4) & Phase C multi-decoder eval (CPU)
 ├── notebooks/
-│   ├── 01_week1_smoke_sw900.ipynb
+│   ├── 01_tier1_smoke_sw900.ipynb
 │   ├── 02_tier1_sw900_100drugs.ipynb
 │   ├── 03_tier2_geo_lusc_prep.ipynb
 │   ├── 04_tier2_inference_and_baselines.ipynb
-│   ├── 05_week4_lusc_bulk_decoder.ipynb
+│   ├── 05_tier2_lusc_bulk_decoder.ipynb
 │   └── 06_tier3_clinical_lusc.ipynb
 └── tests/                                       # 137 offline CPU pytest unit tests
 ```

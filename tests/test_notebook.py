@@ -18,11 +18,11 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOKS_DIR = REPO_ROOT / "notebooks"
-NB_PATH = NOTEBOOKS_DIR / "01_week1_smoke_sw900.ipynb"
+NB_PATH = NOTEBOOKS_DIR / "01_tier1_smoke_sw900.ipynb"
 TIER1_NB_PATH = NOTEBOOKS_DIR / "02_tier1_sw900_100drugs.ipynb"
 TIER2_NB_PATH = NOTEBOOKS_DIR / "03_tier2_geo_lusc_prep.ipynb"
-WEEK3_NB_PATH = NOTEBOOKS_DIR / "04_tier2_inference_and_baselines.ipynb"
-WEEK4_NB_PATH = NOTEBOOKS_DIR / "05_week4_lusc_bulk_decoder.ipynb"
+TIER2_INF_NB_PATH = NOTEBOOKS_DIR / "04_tier2_inference_and_baselines.ipynb"
+TIER2_DEC_NB_PATH = NOTEBOOKS_DIR / "05_tier2_lusc_bulk_decoder.ipynb"
 TIER3_NB_PATH = NOTEBOOKS_DIR / "06_tier3_clinical_lusc.ipynb"
 ALL_NOTEBOOKS = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
 
@@ -89,7 +89,7 @@ def _assert_no_ruff_name_errors(code: str, label: str) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def test_week1_notebook_valid_nbformat_and_guardrails():
+def test_tier1_smoke_notebook_valid_nbformat_and_guardrails():
     raw = json.loads(NB_PATH.read_text(encoding="utf-8"))
     assert raw["nbformat"] == 4
     assert raw["nbformat_minor"] >= 5
@@ -291,13 +291,13 @@ def test_tier2_notebook_split_stage_execution_has_no_undefined_names():
     _assert_no_ruff_name_errors(summary_only, label="03_tier2 Setup + Stage 6 Summary only")
 
 
-def test_week3_notebook_valid_nbformat_and_dual_phase_guardrails():
-    raw = json.loads(WEEK3_NB_PATH.read_text(encoding="utf-8"))
+def test_tier2_inference_and_baselines_notebook_valid_nbformat_and_dual_phase_guardrails():
+    raw = json.loads(TIER2_INF_NB_PATH.read_text(encoding="utf-8"))
     assert raw["nbformat"] == 4
     assert raw["nbformat_minor"] >= 5
     assert isinstance(raw["cells"], list) and len(raw["cells"]) >= 14
 
-    nb = nbformat.reads(WEEK3_NB_PATH.read_text(encoding="utf-8"), as_version=4)
+    nb = nbformat.reads(TIER2_INF_NB_PATH.read_text(encoding="utf-8"), as_version=4)
     nbformat.validate(nb)
 
     full_source = "\n".join("".join(cell.get("source", [])) for cell in raw["cells"])
@@ -333,7 +333,7 @@ def test_week3_notebook_valid_nbformat_and_dual_phase_guardrails():
     assert "tier2_paired_stats_vs_baselines.csv" in full_source
 
     # Verify atomic global assignment (Cell 12 & 14) and Drive-CSV-first precedence (Cell 15)
-    code_cells = dict(_load_code_cells(WEEK3_NB_PATH))
+    code_cells = dict(_load_code_cells(TIER2_INF_NB_PATH))
     cell12 = code_cells[12]
     assert cell12.index("os.replace(_tmp_sweep, sweep_csv)") < cell12.index("sweep_per_contrast_rows = _sweep_rows")
     cell14 = code_cells[14]
@@ -345,9 +345,9 @@ def test_week3_notebook_valid_nbformat_and_dual_phase_guardrails():
     assert 'require_present=(TIER2_DIR / "tier2_l1000_hcc15_audit.npz").is_file()' in cell15
 
 
-def test_week3_notebook_split_phase_execution_has_no_undefined_names():
+def test_tier2_inference_and_baselines_notebook_split_phase_execution_has_no_undefined_names():
     """Verify Setup+Phase A and Setup+Phase B run cleanly in fresh Colab runtimes (no F821)."""
-    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(WEEK3_NB_PATH)}
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(TIER2_INF_NB_PATH)}
 
     # Setup + Phase A full (L4 GPU)
     phase_a_full = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 5, 6, 7, 8, 9))
@@ -374,15 +374,16 @@ def test_week3_notebook_split_phase_execution_has_no_undefined_names():
     _assert_no_ruff_name_errors(phase_b_b5_refresh, label="04_tier2 Setup + Phase B (fast B5 refresh)")
 
 
-def test_week4_notebook_valid_nbformat_and_cpu_guardrails():
-    raw = json.loads(WEEK4_NB_PATH.read_text(encoding="utf-8"))
+def test_tier2_lusc_bulk_decoder_notebook_valid_nbformat_and_cpu_guardrails():
+    raw = json.loads(TIER2_DEC_NB_PATH.read_text(encoding="utf-8"))
     assert raw["nbformat"] == 4
     assert raw["nbformat_minor"] >= 5
     assert isinstance(raw["cells"], list) and len(raw["cells"]) >= 12
     # Pure CPU High-RAM notebook (0 GPU CUs): must not pin a GPU type
     assert "gpuType" not in raw["metadata"].get("colab", {})
+    assert raw["metadata"]["colab"]["name"] == "05_tier2_lusc_bulk_decoder.ipynb"
 
-    nb = nbformat.reads(WEEK4_NB_PATH.read_text(encoding="utf-8"), as_version=4)
+    nb = nbformat.reads(TIER2_DEC_NB_PATH.read_text(encoding="utf-8"), as_version=4)
     nbformat.validate(nb)
 
     full_source = "\n".join("".join(cell.get("source", [])) for cell in raw["cells"])
@@ -404,12 +405,12 @@ def test_week4_notebook_valid_nbformat_and_cpu_guardrails():
     assert "load_lusc_bulk_decoder_artifact" in full_source
     assert "evaluate_lusc_decoder_on_hcc15_audit" in full_source
     assert "week4_gate4_verdict.json" in full_source
-    assert "WEEK4_ONLY_REFRESH_GT_RANKED" in full_source
+    assert "TIER2_DECODER_ONLY_REFRESH_GT_RANKED" in full_source
 
     # Verify atomic global assignments (Cells 6 & 8) and Drive-files-first loading (Cell 10)
-    code_cells = dict(_load_code_cells(WEEK4_NB_PATH))
+    code_cells = dict(_load_code_cells(TIER2_DEC_NB_PATH))
     cell6 = code_cells[6]
-    assert cell6.index('atomic_write_csv(WEEK4_DIR / "week4_alpha_sweep_summary.csv", _alpha_sweep_rows)') < cell6.index("alpha_sweep_rows_w4 = _alpha_sweep_rows")
+    assert cell6.index('atomic_write_csv(DECODER_OUT_DIR / "week4_alpha_sweep_summary.csv", _alpha_sweep_rows)') < cell6.index("alpha_sweep_rows_w4 = _alpha_sweep_rows")
     cell8 = code_cells[8]
     assert cell8.index("atomic_write_csv(ab_csv_path, _ablation_rows)") < cell8.index("ablation_per_contrast_rows = _ablation_rows")
     cell10 = code_cells[10]
@@ -418,25 +419,25 @@ def test_week4_notebook_valid_nbformat_and_cpu_guardrails():
     assert cell10.index("if alpha_csv_g4.is_file()") < cell10.index('globals().get("alpha_sweep_rows_w4")')
 
 
-def test_week4_notebook_split_stage_execution_has_no_undefined_names():
-    """Verify resumable Week 4 CPU notebook stages run cleanly after Bootstrap (no F821/F811)."""
-    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(WEEK4_NB_PATH)}
+def test_tier2_lusc_bulk_decoder_notebook_split_stage_execution_has_no_undefined_names():
+    """Verify resumable Tier 2 bulk decoder CPU notebook stages run cleanly after Bootstrap (no F821/F811)."""
+    cells_by_idx = {idx: _strip_ipython_magics(src) for idx, src in _load_code_cells(TIER2_DEC_NB_PATH)}
 
     # Full sequential execution
     full_seq = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 6, 8, 10, 12))
-    _assert_no_ruff_name_errors(full_seq, label="05_week4 full sequential")
+    _assert_no_ruff_name_errors(full_seq, label="05_tier2_decoder full sequential")
 
     # Skip optional secondary ablations cell (8)
     skip_ablations = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 4, 6, 10, 12))
-    _assert_no_ruff_name_errors(skip_ablations, label="05_week4 skip ablations")
+    _assert_no_ruff_name_errors(skip_ablations, label="05_tier2_decoder skip ablations")
 
     # Resume directly at Gate 4 stats + full refit from saved Drive OOF NPZ checkpoints
     resume_gate4 = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 10, 12))
-    _assert_no_ruff_name_errors(resume_gate4, label="05_week4 resume Gate 4 + full refit")
+    _assert_no_ruff_name_errors(resume_gate4, label="05_tier2_decoder resume Gate 4 + full refit")
 
     # Standalone full refit & quarantined HCC15 audit
     refit_only = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in (2, 12))
-    _assert_no_ruff_name_errors(refit_only, label="05_week4 standalone full refit")
+    _assert_no_ruff_name_errors(refit_only, label="05_tier2_decoder standalone full refit")
 
 
 def _load_script_parser(script_name: str):

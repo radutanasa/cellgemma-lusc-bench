@@ -11,7 +11,7 @@ from scipy.stats import pearsonr, spearmanr
 
 @dataclass(frozen=True)
 class Gate1Result:
-    """Structured Week 1 Gate 1 Go/No-Go verification report."""
+    """Structured Tier 1 Gate 1 Go/No-Go verification report."""
 
     passed: bool
     vllm_mean_pearson_delta: float
@@ -453,7 +453,7 @@ def evaluate_gate1(
     median_latency_s: float | None = None,
     split_half_r: Sequence[float] | np.ndarray | None = None,
 ) -> Gate1Result:
-    """Evaluate Week 1 Gate 1 Go/No-Go criteria before scaling to Tiers 1-4."""
+    """Evaluate Tier 1 Gate 1 Go/No-Go criteria before scaling to Tiers 1-4."""
     vllm_arr = np.asarray(vllm_pearsons, dtype=np.float64)
     hf_arr = np.asarray(hf_pearsons, dtype=np.float64)
     ms_arr = np.asarray(mean_shift_pearsons, dtype=np.float64)

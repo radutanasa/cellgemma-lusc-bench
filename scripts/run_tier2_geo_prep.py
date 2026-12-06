@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Week 2 Tier 2 external OOD LUSC GEO perturbation prep CLI runner (Colab CPU High-RAM / local).
+"""Tier 2 external OOD LUSC GEO perturbation prep CLI runner (Colab CPU High-RAM / local).
 
 Stages (`--stage`):
 - `download`  : Downloads NCBI GRCh38.p13 annotation + direct FTP files for selected Tier 2 studies
@@ -97,7 +97,7 @@ def _parse_studies(raw: str | None) -> list[str] | None:
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create Tier 2 prep CLI parser with env-var fallbacks for `colab exec -f`."""
     parser = argparse.ArgumentParser(
-        description="Run Week 2 Tier 2 external OOD LUSC GEO perturbation data prep (CPU High-RAM)."
+        description="Run Tier 2 external OOD LUSC GEO perturbation data prep (CPU High-RAM)."
     )
     parser.add_argument(
         "--stage",

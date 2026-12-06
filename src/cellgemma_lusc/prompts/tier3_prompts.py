@@ -1,6 +1,6 @@
 """Tier 3 clinical LUSC prompt construction and deterministic JSONL checkpoint I/O.
 
-Builds CellGemma clinical/TISCH prompts for Week 5 clinical evaluation cohorts using
+Builds CellGemma clinical/TISCH prompts for Tier 3 clinical evaluation cohorts using
 `builder.py` expression serialization and Gemma 4 turn formatting:
 - `GSE207422`: neoadjuvant anti-PD-1 + chemotherapy (MPR vs NMPR; whole TME, broad
   compartments, pre-Tx bulk)

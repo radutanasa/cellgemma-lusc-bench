@@ -1,4 +1,4 @@
-"""Unit and integration tests for Week 4 Assay-Calibrated LUSC Bulk ExpressionDecoder."""
+"""Unit and integration tests for Tier 2 Assay-Calibrated LUSC Bulk ExpressionDecoder."""
 
 from __future__ import annotations
 
@@ -87,7 +87,7 @@ def _build_assay_shifted_bulk_fixture(
     shared_lusc_shift = rng.normal(0.0, 0.35, size=n_genes).astype(np.float32)
     mismatched_tahoe_prior = rng.normal(0.0, 0.18, size=n_genes).astype(np.float32)
 
-    for idx, (cid, acc, stratum, cl, pert, ptype) in enumerate(specs):
+    for cid, acc, stratum, cl, pert, ptype in specs:
         ctrl_log2 = rng.uniform(5.0, 9.0, size=n_genes).astype(np.float32)
         ctrl_cp10k = (ctrl_log2 * 0.65).astype(np.float32)
 
@@ -467,9 +467,9 @@ def test_artifact_and_oof_atomic_roundtrip(tmp_path):
     assert np.all(e2 >= 0.0)
 
 
-def test_run_week4_lusc_decoder_cli_smoke_offline(tmp_path, monkeypatch):
-    """End-to-end offline CLI smoke test for scripts/run_week4_lusc_decoder.py."""
-    mod = _load_script("run_week4_lusc_decoder.py")
+def test_run_tier2_lusc_bulk_decoder_cli_smoke_offline(tmp_path, monkeypatch):
+    """End-to-end offline CLI smoke test for scripts/run_tier2_lusc_bulk_decoder.py."""
+    mod = _load_script("run_tier2_lusc_bulk_decoder.py")
     drive_root = tmp_path / "drive"
     tier2_dir = drive_root / "tier2"
     bundle, records, naive_preds = _build_assay_shifted_bulk_fixture(n_genes=24, seed=41)
@@ -483,7 +483,7 @@ def test_run_week4_lusc_decoder_cli_smoke_offline(tmp_path, monkeypatch):
     for rec in records.values():
         store.append(rec)
 
-    # Write Week 3 pretrained sweep CSV & baselines CSV
+    # Write Tier 2 pretrained sweep CSV & baselines CSV
     metrics_dir = drive_root / "results" / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)
     pre_rows = evaluate_method_contrasts(
@@ -578,7 +578,7 @@ def test_run_week4_lusc_decoder_cli_smoke_offline(tmp_path, monkeypatch):
             "--no-run-gsea",
         ]
     )
-    summary = mod.run_week4_lusc_decoder(args)
+    summary = mod.run_tier2_lusc_bulk_decoder(args)
 
     out_dir = drive_root / "results" / "week4_lusc_decoder"
     assert (out_dir / "lusc_bulk_loso_oof_predictions.npz").is_file()
@@ -649,7 +649,7 @@ def test_run_week4_lusc_decoder_cli_smoke_offline(tmp_path, monkeypatch):
             "--only-refresh-ground-truth-ranked",
         ]
     )
-    ref_summary = mod.run_week4_lusc_decoder(ref_args)
+    ref_summary = mod.run_tier2_lusc_bulk_decoder(ref_args)
     assert ref_summary["only_refreshed_ground_truth_ranked"] is True
     assert cv_calls == ["ablation_lusc_bulk_loso__ground_truth_ranked"]
     # Exported artifact and LOSO OOF NPZ untouched

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Week 2 Tier 1 SW 900 (100 active drugs) dual-phase CLI runner for Google Colab.
+"""Tier 1 SW 900 (100 active drugs) dual-phase CLI runner for Google Colab.
 
 Splits cleanly into:
 - `--stage prep`  (Phase A — CPU High-RAM, 0 GPU CUs): resumable per-plate full-plate
@@ -109,7 +109,7 @@ def _parse_plates(raw: str) -> tuple[str, ...]:
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create Tier 1 argument parser with env-var fallbacks for `colab exec -f`."""
     parser = argparse.ArgumentParser(
-        description="Run Week 2 Tier 1 SW 900 (100 active drugs) prep, vLLM inference, and eval."
+        description="Run Tier 1 SW 900 (100 active drugs) prep, vLLM inference, and eval."
     )
     parser.add_argument(
         "--stage",

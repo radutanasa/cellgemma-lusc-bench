@@ -1,4 +1,4 @@
-"""Unit tests for evaluation metrics and Week 1 Gate 1 Go/No-Go evaluator."""
+"""Unit tests for evaluation metrics and Tier 1 Gate 1 Go/No-Go evaluator."""
 
 import numpy as np
 

@@ -34,6 +34,7 @@ dependencies = [
 gpu = [
   "torch>=2.5.0",
   "transformers>=5.20.0",
+  "huggingface-hub>=1.0.0",
   "accelerate>=1.2.0",
   "safetensors>=0.5.0",
   "vllm>=0.9.0",

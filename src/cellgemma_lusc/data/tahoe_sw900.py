@@ -761,7 +761,7 @@ def stream_sw900_subset(
     seed: int = 42,
     hf_token: str | None = None,
 ) -> TahoeSW900SmokeBundle:
-    """High-SNR PyArrow entry point for `SW 900` (`CVCL_1731`) extraction (Week 1 & Tier 1)."""
+    """High-SNR PyArrow entry point for `SW 900` (`CVCL_1731`) extraction (Tier 1 smoke & full)."""
     return extract_sw900_active_subset(
         target_genes=target_genes,
         cache_path=cache_path,

@@ -466,7 +466,7 @@ def parse_gse292426_log2cpm(path: str | Path) -> pd.DataFrame:
         raw_cols = [c.strip() for c in header_line.split("\t")]
         fixed_cols: list[str] = []
         seen_counts: dict[str, int] = {}
-        for pos, col in enumerate(raw_cols):
+        for col in raw_cols:
             if col == "H2170_Veh_1" and seen_counts.get("H2170_Veh_1", 0) == 1:
                 fixed_name = "H2170_Veh_2"
             elif col in seen_counts:

@@ -1,4 +1,4 @@
-"""Tests for Week 3 CLI scripts (`run_tier2_inference.py` and `run_week3_baselines.py`)."""
+"""Tests for Tier 2 CLI scripts (`run_tier2_inference.py` and `run_tier2_baselines.py`)."""
 
 from __future__ import annotations
 
@@ -99,8 +99,8 @@ def test_run_tier2_inference_arg_parser_defaults():
     assert args.scaling_view == "raw_log2cpm"
 
 
-def test_run_week3_baselines_end_to_end_offline(tmp_path, monkeypatch):
-    mod = _load_script("run_week3_baselines.py")
+def test_run_tier2_baselines_end_to_end_offline(tmp_path, monkeypatch):
+    mod = _load_script("run_tier2_baselines.py")
     drive_root = tmp_path / "drive"
     tier2_dir = drive_root / "tier2"
     bundle = _build_dummy_tier2(tier2_dir)
@@ -178,7 +178,7 @@ def test_run_week3_baselines_end_to_end_offline(tmp_path, monkeypatch):
             "--no-run-gsea",
         ]
     )
-    summary = mod.run_week3_baselines(args)
+    summary = mod.run_tier2_baselines(args)
     metrics_dir = drive_root / "results" / "metrics"
     assert (metrics_dir / "tier1_gate3_baselines_summary.json").is_file()
     assert (metrics_dir / "tier2_pretrained_decoder_sweep.csv").is_file()
@@ -191,9 +191,9 @@ def test_run_week3_baselines_end_to_end_offline(tmp_path, monkeypatch):
     assert summary["n_tier2_contrasts"] == 5
 
 
-def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypatch):
+def test_run_tier2_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypatch):
     """Verify Phase B fails loud on empty L1000 .npz and overwrites stale zero B5 CSVs on refresh."""
-    mod = _load_script("run_week3_baselines.py")
+    mod = _load_script("run_tier2_baselines.py")
     drive_root = tmp_path / "drive"
     tier2_dir = drive_root / "tier2"
     bundle = _build_dummy_tier2(tier2_dir)
@@ -266,7 +266,7 @@ def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypa
         "--no-run-tier1-gate3",
     ]
     with pytest.raises(ValueError, match="empty L1000HCC15AuditBundle"):
-        mod.run_week3_baselines(mod.build_arg_parser().parse_args(base_cli))
+        mod.run_tier2_baselines(mod.build_arg_parser().parse_args(base_cli))
 
     # 2. Seed stale all-zero B5 CSVs + rebuilt non-empty L1000 bundle -> refresh overwrites all CSVs
     metrics_dir = drive_root / "results" / "metrics"
@@ -302,7 +302,7 @@ def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypa
     save_l1000_hcc15_audit_bundle(good_l1k, tier2_dir / "tier2_l1000_hcc15_audit.npz")
 
     # First full Phase B run builds pretrained sweep + fresh B5
-    summary1 = mod.run_week3_baselines(mod.build_arg_parser().parse_args(base_cli))
+    summary1 = mod.run_tier2_baselines(mod.build_arg_parser().parse_args(base_cli))
     assert summary1["b5_lincs_cmap"]["n_ref_signatures"] == 2
     df_base = pd.read_csv(metrics_dir / "tier2_baselines_per_contrast.csv")
     b5_chem = df_base[(df_base["method"] == "B5_lincs_cmap") & (df_base["stratum"] == "in_vitro_chemical")]
@@ -323,7 +323,7 @@ def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypa
         [{"method": "B5_lincs_cmap", "contrast_id": "C1", "stratum": "in_vitro_chemical", "pearson_delta": 0.0, "top50_dir_match": 0.0}]
     ).to_csv(metrics_dir / "tier2_baselines_per_contrast.csv", index=False)
 
-    summary2 = mod.run_week3_baselines(
+    summary2 = mod.run_tier2_baselines(
         mod.build_arg_parser().parse_args(base_cli + ["--reuse-pretrained-sweep"])
     )
     assert sweep_called["count"] == 0
@@ -344,7 +344,7 @@ def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypa
         "run_residual_mlp_tier2_cv",
         lambda *a, **kw: mlp_called.__setitem__("count", mlp_called["count"] + 1),
     )
-    summary3 = mod.run_week3_baselines(
+    summary3 = mod.run_tier2_baselines(
         mod.build_arg_parser().parse_args(base_cli + ["--reuse-pretrained-sweep", "--only-refresh-b5"])
     )
     assert mlp_called["count"] == 0
@@ -367,7 +367,7 @@ def test_run_week3_baselines_b5_cache_refresh_and_empty_guard(tmp_path, monkeypa
     partial_df = df_base3[df_base3["method"] != "B4_rhaister_loco"]
     partial_df.to_csv(metrics_dir / "tier2_baselines_per_contrast.csv", index=False)
 
-    summary4 = mod.run_week3_baselines(
+    summary4 = mod.run_tier2_baselines(
         mod.build_arg_parser().parse_args(base_cli + ["--reuse-pretrained-sweep", "--only-refresh-b5"])
     )
     assert summary4["only_refreshed_b5"] is False
