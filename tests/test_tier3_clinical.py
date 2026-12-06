@@ -743,3 +743,127 @@ def test_tier3_cold_start_subprocess_imports_no_circular_import():
             check=False,
         )
         assert res.returncode == 0, f"CLI --help failed for {script_rel}:\n{res.stderr}"
+
+
+def test_tier3_phase_b_real_vllm_runner_encode_no_double_bos_to_phase_c_eval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Exercise REAL VLLMCellGemmaRunner._encode_no_double_bos + run() -> Phase C run_phase_eval()."""
+    prep_mod = _load_script("prepare_tier3_clinical.py")
+    run_mod = _load_script("run_tier3_clinical.py")
+
+    tier3_dir, out_dir = tmp_path / "processed", tmp_path / "results"
+    genes = ["CD3D", "NKG7", "LYZ", "KRT5", "MS4A1", "TP53"]
+    ctrl_shared = normalize_cellgemma_log1p(np.array([50, 30, 10, 5, 4, 1], dtype=np.float32))
+    ctrl_leak = normalize_cellgemma_log1p(np.array([10, 40, 20, 15, 10, 5], dtype=np.float32))
+    obs_sig = np.array([0.8, 0.5, -0.2, -0.7, 0.1, -0.1], dtype=np.float32)
+
+    g24_recs = [
+        Tier3ContrastRecord("G24_P1_t_nk", "GSE243013_vs_GSE154826", "P1", "t_nk", "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "pCR", "10x", 100, 100, 5, 5, False, True),
+        Tier3ContrastRecord("G24_P2_t_nk", "GSE243013_vs_GSE154826", "P2", "t_nk", "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "non-MPR", "10x", 100, 100, 5, 5, False, True),
+    ]
+    g24_ctrl = np.stack([ctrl_shared, ctrl_shared], axis=0)
+    g24_obs = np.stack([obs_sig, -0.5 * obs_sig], axis=0)
+    save_tier3_bundle(Tier3CohortBundle("GSE243013_vs_GSE154826", genes, g24_ctrl, g24_ctrl + g24_obs, g24_obs, g24_recs), tier3_dir)
+
+    g17_recs = [
+        Tier3ContrastRecord("GSE176021_MD01_t_nk", "GSE176021", "MD01-005", "t_nk", "normal_lung_to_tumor_pd1", "Nivolumab", "MPR", "10x", 40, 40, 2, 2, True, False),
+    ]
+    g17_ctrl = ctrl_leak.reshape(1, -1)
+    g17_obs = obs_sig.reshape(1, -1)
+    save_tier3_bundle(Tier3CohortBundle("GSE176021", genes, g17_ctrl, g17_ctrl + g17_obs, g17_obs, g17_recs), tier3_dir)
+
+    # 1. Build real wrapped outcome-blind prompts via --rebuild-prompts-only
+    prep_mod.run_prepare_tier3(
+        prep_mod.build_arg_parser().parse_args([
+            "--out-dir", str(tier3_dir), "--n-samples-per-contrast", "2", "--rebuild-prompts-only",
+        ])
+    )
+
+    # 2. Install fake vllm backend (REAL VLLMCellGemmaRunner._encode_no_double_bos and run() execute!)
+    encoded_texts: list[str] = []
+    encoded_token_lists: list[list[int]] = []
+
+    class _StrictTokenizer:
+        bos_token_id = 2
+        eos_token_id = 1
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return 107 if tok == "<turn|>" else -1
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            assert add_special_tokens is False
+            assert text.startswith("<bos><|turn>user\n") and text.endswith("<turn|>\n<|turn>model\n")
+            assert text.count("<bos>") == 1
+            encoded_texts.append(text)
+            toks = [2] + [10 + (i % 50) for i in range(max(4, len(text.split()) // 4))]
+            encoded_token_lists.append(toks)
+            return toks
+
+    class _FakeTokensPrompt:
+        def __init__(self, prompt_token_ids: list[int]):
+            self.prompt_token_ids = prompt_token_ids
+
+    class _FakeSamplingParams:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeLLM:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def get_tokenizer(self):
+            return _StrictTokenizer()
+
+        def generate(self, prompts, sampling_params):
+            n_rep = int(sampling_params.kwargs.get("n", 1))
+            outs = []
+            for _ in prompts:
+                seqs = [
+                    types.SimpleNamespace(text="+CD3D +NKG7 -KRT5", token_ids=[11, 12, 13], finish_reason="stop")
+                    for _ in range(n_rep)
+                ]
+                outs.append(types.SimpleNamespace(outputs=seqs))
+            return outs
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.LLM = _FakeLLM  # type: ignore[attr-defined]
+    fake_vllm.SamplingParams = _FakeSamplingParams  # type: ignore[attr-defined]
+    fake_vllm.TokensPrompt = _FakeTokensPrompt  # type: ignore[attr-defined]
+    fake_vllm_ps = types.ModuleType("vllm.distributed.parallel_state")
+    fake_vllm_ps.destroy_model_parallel = lambda: None  # type: ignore[attr-defined]
+    fake_vllm_ps.destroy_distributed_environment = lambda: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", types.ModuleType("vllm.distributed"))
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", fake_vllm_ps)
+
+    import huggingface_hub
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kw: str(tmp_path / "fake_hf"))
+
+    inf_summary = run_mod.run_phase_inference(
+        run_mod.build_arg_parser().parse_args([
+            "--phase", "inference", "--tier3-dir", str(tier3_dir), "--out-dir", str(out_dir), "--resume",
+        ])
+    )
+    assert inf_summary["n_unique_prompts"] == 2  # G24 P1+P2 deduped to 1 + G17 = 2
+    assert inf_summary["n_completed"] == 3
+    assert len(encoded_texts) == 2
+    assert all(toks[0] == 2 and toks[1] != 2 for toks in encoded_token_lists)
+
+    # 3. Feed those exact generated records straight into Phase C run_phase_eval()
+    torch.manual_seed(3)
+    lusc_dir = save_decoder(ExpressionDecoder(), tmp_path / "lusc_ckpt", mean_delta_global={g: -0.05 for g in genes})
+    monkeypatch.setattr(run_mod, "load_pretrained_decoder", lambda name, **kw: (ExpressionDecoder().eval(), {g: -0.02 for g in genes}))
+
+    eval_rep = run_mod.run_phase_eval(
+        run_mod.build_arg_parser().parse_args([
+            "--phase", "eval", "--tier3-dir", str(tier3_dir), "--out-dir", str(out_dir),
+            "--decoders", "tisch", "mean_global", "lusc_bulk", "--lusc-bulk-decoder-dir", str(lusc_dir),
+        ])
+    )
+    assert eval_rep["decoders"] == ["tisch", "mean_global", "lusc_bulk"]
+    assert eval_rep["delta_leak_by_decoder"]["tisch"]["n_leakage_contrasts"] == 1
+    assert eval_rep["delta_leak_by_decoder"]["tisch"]["n_unseen_t_cell_contrasts"] == 2
+    g24_resp = next(r for r in eval_rep["responder_separation_by_decoder"]["tisch"] if r["cohort_id"] == "GSE243013_vs_GSE154826")
+    assert g24_resp["predictions_identical"] is True
+    assert np.isnan(g24_resp["auroc_pred_vs_obs"])

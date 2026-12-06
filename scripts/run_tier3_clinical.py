@@ -516,7 +516,11 @@ def run_phase_eval(args: argparse.Namespace) -> dict[str, Any]:
         valids, truncs = [], []
         for row_i, (b_i, r_i, _, samples) in enumerate(eval_items):
             b, ctrl = bundles[b_i], bundles[b_i].control_expr[r_i]
-            base = ctrl if prior_mode == "unconditioned" else (ctrl + mean_vecs[b_i])
+            base = (
+                ctrl
+                if prior_mode == "unconditioned"
+                else np.maximum(0.0, ctrl + mean_vecs[b_i]).astype(np.float32)
+            )
             lfcs = [
                 reconstruct_expression(txt, b.gene_names, ctrl, base, decoder, prior_mode=prior_mode, task_one_hot=task_one_hot, is_truncated=is_t, device="cpu")[1]
                 for txt, is_t in samples

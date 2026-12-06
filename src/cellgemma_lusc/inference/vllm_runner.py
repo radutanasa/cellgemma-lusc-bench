@@ -302,7 +302,14 @@ class VLLMCellGemmaRunner:
         self.sampling_params = build_vllm_sampling_params(self.tokenizer, cfg)
 
     def _encode_no_double_bos(self, prompt: str) -> list[int]:
-        wrapped = wrap_gemma4_turn(prompt)
+        if prompt.startswith("<bos><|turn>user\n") and prompt.endswith("<turn|>\n<|turn>model\n"):
+            if prompt.count("<bos>") != 1:
+                raise ValueError(
+                    f"Prompt contains {prompt.count('<bos>')} '<bos>' tokens; expected exactly 1."
+                )
+            wrapped = prompt
+        else:
+            wrapped = wrap_gemma4_turn(prompt)
         token_ids: list[int] = self.tokenizer.encode(wrapped, add_special_tokens=False)
         bos_id = getattr(self.tokenizer, "bos_token_id", None)
         if bos_id is not None and len(token_ids) >= 2:
