@@ -13,7 +13,9 @@ from cellgemma_lusc.decoder.expression_decoder import (
     load_pretrained_decoder,
     reconstruct_expression,
     save_decoder,
+    task_one_hot,
     train_expression_decoder,
+    validate_decoder_task_one_hot,
 )
 from cellgemma_lusc.decoder.lusc_bulk_decoder import (
     ARTIFACT_SCHEMA_VERSION,
@@ -99,5 +101,7 @@ __all__ = [
     "save_nested_cv_outputs",
     "select_best_naive_pretrained_method",
     "sweep_pretrained_decoders",
+    "task_one_hot",
     "train_expression_decoder",
+    "validate_decoder_task_one_hot",
 ]

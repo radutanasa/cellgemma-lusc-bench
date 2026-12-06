@@ -1,6 +1,7 @@
 """Unit tests for exact ExpressionDecoder parameter contract, Eq. M.9/M.10, and safetensors I/O."""
 
 import numpy as np
+import pytest
 import torch
 
 from cellgemma_lusc.decoder.expression_decoder import (
@@ -13,7 +14,9 @@ from cellgemma_lusc.decoder.expression_decoder import (
     load_pretrained_decoder,
     reconstruct_expression,
     save_decoder,
+    task_one_hot,
     train_expression_decoder,
+    validate_decoder_task_one_hot,
 )
 
 
@@ -92,3 +95,53 @@ def test_decoder_save_reload_strict_and_train(tmp_path):
     assert np.all(pred_expr >= 0.0)
     assert res_vec[2] == 0.0  # Unpredicted gene gets zero residual
     np.testing.assert_allclose(pred_lfc, pred_expr - ctrl, atol=1e-6)
+
+
+def test_dead_batchnorm_task_slot_guard_raises_and_allows_trained_slots():
+    dec = ExpressionDecoder(input_dim=12, hidden_dims=[32, 32, 32])
+    dec.eval()
+    # Mirror pretrained decoders/tisch bn0 stats: slots oh[0..3], oh[7] active; oh[4..6] dead (mean=0, var=0)
+    with torch.no_grad():
+        dec.bn0.running_mean.zero_()
+        dec.bn0.running_var.fill_(1.0)
+        for slot in (0, 1, 2, 3, 7):
+            dec.bn0.running_mean[4 + slot] = 0.2
+            dec.bn0.running_var[4 + slot] = 0.16
+        for dead_slot in (4, 5, 6):
+            dec.bn0.running_mean[4 + dead_slot] = 0.0
+            dec.bn0.running_var[4 + dead_slot] = 0.0
+
+    genes = ["TP53", "SOX2", "NFE2L2"]
+    ctrl = np.array([2.0, 1.0, 0.5], dtype=np.float32)
+
+    # Dead slots oh[4], oh[5], oh[6] MUST raise ValueError in validator, reconstruct_expression, and forward()
+    for dead_slot in (4, 5, 6):
+        bad_oh = [0.0] * 8
+        bad_oh[dead_slot] = 1.0
+        with pytest.raises(ValueError, match="untrained/dead BatchNorm1d"):
+            validate_decoder_task_one_hot(dec, bad_oh)
+        with pytest.raises(ValueError, match="untrained/dead BatchNorm1d"):
+            reconstruct_expression("+TP53 -SOX2", genes, ctrl, ctrl, dec, task_one_hot=bad_oh)
+        feats = torch.tensor([[1.0, 0.0, 1.0, 1.0] + bad_oh], dtype=torch.float32)
+        with pytest.raises(ValueError, match="untrained/dead BatchNorm1d"):
+            dec(feats, torch.tensor([2.0], dtype=torch.float32))
+
+    # Trained slots oh[0] ("unconditioned") and oh[7] ("mean_global") succeed with finite outputs
+    for mode in ("unconditioned", "mean_global"):
+        oh = task_one_hot(mode)
+        validate_decoder_task_one_hot(dec, oh)
+        pred_expr, pred_lfc, _ = reconstruct_expression(
+            "+TP53 -SOX2", genes, ctrl, ctrl, dec, prior_mode=mode, task_one_hot=oh
+        )
+        assert np.all(np.isfinite(pred_expr)) and np.all(np.isfinite(pred_lfc))
+
+    # Single-task custom decoder (constant oh[7]==1.0 -> running_mean=1.0, running_var=0.0) stays allowed
+    single_task = ExpressionDecoder(input_dim=12, hidden_dims=[32, 32, 32]).eval()
+    with torch.no_grad():
+        single_task.bn0.running_mean[4:12].zero_()
+        single_task.bn0.running_var[4:12].zero_()
+        single_task.bn0.running_mean[4 + 7] = 1.0
+    validate_decoder_task_one_hot(single_task, task_one_hot("mean_global"))
+    with pytest.raises(ValueError, match="untrained/dead BatchNorm1d"):
+        validate_decoder_task_one_hot(single_task, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+

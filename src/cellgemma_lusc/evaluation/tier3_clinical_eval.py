@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -82,6 +83,7 @@ class ResponderSeparationSummary:
     cohens_d_response_signature: float
     chemo_only_mean_pearson: float | None
     predictions_identical: bool = False
+    unpaired_shared_donor: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -298,23 +300,96 @@ def compute_t_cell_delta_leak(
     )
 
 
+_NOTES_CONTROL_RE = re.compile(r"(?:^|;\s*)(?:control|ctrl_patients)\s*=\s*([^;]+)", re.IGNORECASE)
+
+
+def _parse_optional_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    return None
+
+
+def _is_unpaired_shared_donor_group(group_records: Sequence[Mapping[str, Any]]) -> bool:
+    """Detect whether a cohort/compartment group lacks patient-paired control baselines.
+
+    Returns True when any contrast is marked unpaired/cross-cohort (`contrast_type`, `paired=False`,
+    `unpaired_shared_donor=True`), or when multiple patients share `<= 1` distinct control donor /
+    baseline source (from explicit metadata keys or `notes` `control=...` / `ctrl_patients=...`).
+    """
+    if not group_records:
+        return False
+    for rec in group_records:
+        if _parse_optional_bool(_rec_get(rec, "unpaired_shared_donor")) is True:
+            return True
+        if _parse_optional_bool(_rec_get(rec, "paired", "is_paired")) is False:
+            return True
+        ctype = str(_rec_get(rec, "contrast_type", default="")).strip().lower()
+        if any(tok in ctype for tok in ("unpaired", "cross_cohort", "shared_baseline")):
+            return True
+
+    if len(group_records) >= 2:
+        patients = {
+            str(_rec_get(rec, "patient_id", "donor_id", "sample_id", default="")).strip()
+            for rec in group_records
+        }
+        patients.discard("")
+        if len(patients) >= 2:
+            explicit_ctrls = [
+                str(
+                    _rec_get(
+                        rec,
+                        "control_patient_id",
+                        "control_donor_id",
+                        "baseline_patient_id",
+                        "baseline_source",
+                        default="",
+                    )
+                ).strip()
+                for rec in group_records
+            ]
+            if all(explicit_ctrls) and len(set(explicit_ctrls)) <= 1:
+                return True
+            notes_ctrls: list[str] = []
+            for rec in group_records:
+                m = _NOTES_CONTROL_RE.search(str(_rec_get(rec, "notes", default="")))
+                notes_ctrls.append(m.group(1).strip() if m else "")
+            if all(notes_ctrls) and len(set(notes_ctrls)) <= 1:
+                return True
+    return False
+
+
 def _score_responder_group(
     items: Sequence[tuple[Tier3ContrastMetrics, int]], preds: np.ndarray, obs: np.ndarray, *,
     cohort_id: str, decoder_name: str, compartment: str, chemo_only_mean_pearson: float | None,
+    manifest_records: Sequence[Mapping[str, Any]] | None = None,
 ) -> ResponderSeparationSummary:
     resp = [(m, i) for m, i in items if _classify_response_label(m.response_label) is True]
     non = [(m, i) for m, i in items if _classify_response_label(m.response_label) is False]
     n_r, n_nr = len(resp), len(non)
     predictions_identical = False
+    group_recs = (
+        [manifest_records[i] for _, i in items]
+        if manifest_records is not None
+        else []
+    )
+    unpaired_shared_donor = _is_unpaired_shared_donor_group(group_recs)
     if n_r >= 1 and n_nr >= 1:
         all_idxs = [i for _, i in resp] + [i for _, i in non]
         group_preds = np.nan_to_num(preds[all_idxs], nan=0.0, posinf=0.0, neginf=0.0)
         max_ptp = float(np.max(np.ptp(group_preds, axis=0))) if group_preds.shape[0] >= 2 else 0.0
         if max_ptp <= 1e-12:
-            # Shared-baseline outcome-blind cohort (e.g. GSE243013_vs_GSE154826): every patient
-            # has an identical predicted delta vector, so LOO observed-axis variation would produce
-            # a spurious non-chance AUROC / Cohen's d. Report NaN honestly.
             predictions_identical = True
+        if predictions_identical or unpaired_shared_donor:
+            # Shared-baseline or unpaired shared-donor cohort (e.g., GSE243013_vs_GSE154826 or
+            # GSE207422 where all post-Tx patients share single pre-Tx donor P01): predicted
+            # variation is either zero or Monte Carlo resampling noise, so report NaN honestly.
             auroc = cohens_d = float("nan")
         else:
             r_obs = np.nan_to_num(obs[[i for _, i in resp]], nan=0.0, posinf=0.0, neginf=0.0)
@@ -344,6 +419,7 @@ def _score_responder_group(
         mean_pearson_non_responders=_finite_mean([m.pearson_delta for m, _ in non]),
         cohens_d_response_signature=cohens_d, chemo_only_mean_pearson=chemo_only_mean_pearson,
         predictions_identical=predictions_identical,
+        unpaired_shared_donor=unpaired_shared_donor,
     )
 
 
@@ -375,11 +451,13 @@ def compute_responder_separation(
             summaries.append(_score_responder_group(
                 primary, preds, obs, cohort_id=cohort_id, decoder_name=decoder_name,
                 compartment=compartment, chemo_only_mean_pearson=chemo_mean,
+                manifest_records=manifest_records,
             ))
         if chemo:
             summaries.append(_score_responder_group(
                 chemo, preds, obs, cohort_id=f"{cohort_id}__{CHEMO_ONLY_ARM}",
                 decoder_name=decoder_name, compartment=compartment, chemo_only_mean_pearson=chemo_mean,
+                manifest_records=manifest_records,
             ))
     return summaries
 
@@ -424,6 +502,7 @@ def evaluate_tier3_multi_decoder(
             "n_contrasts": len(ms), "n_unseen_contrasts": len(unseen),
             "unseen_mean_pearson": _finite_mean([m.pearson_delta for m in unseen]),
             "unseen_mean_dir50": _finite_mean([m.top50_deg_dir_acc for m in unseen]),
+            "unseen_mean_mse": _finite_mean([m.mse_delta for m in unseen]),
             "unseen_t_nk_mean_pearson": leak.unseen_mean_pearson,
             "leakage_t_nk_mean_pearson": leak.leakage_mean_pearson,
             "delta_leak_pearson": leak.delta_leak_pearson,

@@ -58,6 +58,60 @@ TASK_ONE_HOT: dict[str, list[float]] = {
 }
 
 
+def _resolve_task_one_hot(prior_mode: str) -> tuple[float, ...]:
+    key = str(prior_mode).strip().lower()
+    if key == "no_prior":
+        key = "unconditioned"
+    elif key == "mean_pert":
+        key = "mean_perturbation"
+    if key not in TASK_ONE_HOT:
+        raise ValueError(f"Unsupported prior_mode {prior_mode!r}; expected one of {sorted(TASK_ONE_HOT)}.")
+    return tuple(TASK_ONE_HOT[key])
+
+
+def task_one_hot(prior_mode: str) -> tuple[float, ...]:
+    """Return the 8-dim task one-hot tuple for a supported `prior_mode`."""
+    return _resolve_task_one_hot(prior_mode)
+
+
+def validate_decoder_task_one_hot(
+    decoder: ExpressionDecoder,
+    one_hot: Sequence[float],
+    *,
+    var_atol: float = 1e-12,
+    mean_atol: float = 1e-3,
+) -> None:
+    """Fail loudly if an eval-mode `ExpressionDecoder` queries a dead untrained `BatchNorm1d` task slot.
+
+    In `BatchNorm1d` eval mode (`eps=1e-5`), passing an active `1.0` into an untrained slot whose
+    `running_mean == 0.0` and `running_var == 0.0` (e.g., `oh[4..6]` on pretrained `tisch`/`tahoe`
+    decoders) divides by `sqrt(1e-5)` (`~316x`), exploding activations and inverting `-GENE` signs.
+    Single-task custom decoders trained with constant `1.0` in their active slot have
+    `running_mean ~= 1.0`, so `|val - running_mean| <= mean_atol` passes cleanly.
+    """
+    oh = [float(x) for x in one_hot]
+    if len(oh) != 8:
+        raise ValueError(f"task_one_hot must have length 8, got {len(oh)}.")
+    if decoder.training:
+        return
+    running_var = getattr(decoder.bn0, "running_var", None)
+    running_mean = getattr(decoder.bn0, "running_mean", None)
+    if running_var is None or running_mean is None or running_var.numel() < 12 or running_mean.numel() < 12:
+        return
+    for slot_idx, val in enumerate(oh):
+        if abs(val) <= 0.0:
+            continue
+        bn_idx = 4 + slot_idx
+        slot_var = float(running_var[bn_idx].item())
+        slot_mean = float(running_mean[bn_idx].item())
+        if (not np.isfinite(slot_var) or slot_var <= var_atol) and abs(val - slot_mean) > mean_atol:
+            raise ValueError(
+                f"Active task_one_hot slot oh[{slot_idx}] (bn0[{bn_idx}]) targets an untrained/dead "
+                f"BatchNorm1d feature (running_mean={slot_mean:.3e}, running_var={slot_var:.3e} <= {var_atol:.1e}). "
+                "Use a trained task slot (e.g., task_one_hot('unconditioned') = oh[0] or task_one_hot('mean_global') = oh[7])."
+            )
+
+
 class ExpressionDecoder(nn.Module):
     """Exact Stage 2 MLP reconstructing continuous residual expression deltas.
 
@@ -95,6 +149,9 @@ class ExpressionDecoder(nn.Module):
         control_expression: torch.Tensor,
     ) -> torch.Tensor:
         """Predict continuous residual deltas given 12-dim gene features and baseline expression."""
+        if not self.training and features.ndim == 2 and features.shape[0] > 0 and features.shape[1] >= 12:
+            active_slots = features[:, 4:12].detach().abs().amax(dim=0).cpu().tolist()
+            validate_decoder_task_one_hot(self, active_slots)
         eps = 1e-6
         ctrl = control_expression.view(-1, 1)
         x = self.mlp(torch.cat([features, ctrl], dim=1))
@@ -293,6 +350,14 @@ def reconstruct_expression(
             clamp_floor=clamp_floor,
         )
 
+    resolved_task_oh = (
+        list(_resolve_task_one_hot(prior_mode))
+        if task_one_hot is None
+        else [float(x) for x in task_one_hot]
+    )
+    decoder.eval()
+    validate_decoder_task_one_hot(decoder, resolved_task_oh)
+
     residual_vec = np.zeros_like(baseline, dtype=np.float32)
     feats, base_vals, idxs = build_decoder_features(
         up_genes=parsed.up_genes,
@@ -302,11 +367,10 @@ def reconstruct_expression(
         eff_up=parsed.eff_up,
         eff_down=parsed.eff_down,
         prior_mode=prior_mode,
-        task_one_hot=task_one_hot,
+        task_one_hot=resolved_task_oh,
     )
 
     if idxs:
-        decoder.eval()
         with torch.no_grad():
             deltas = decoder(
                 torch.tensor(feats, dtype=torch.float32, device=device),

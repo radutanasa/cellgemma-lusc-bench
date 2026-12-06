@@ -866,4 +866,168 @@ def test_tier3_phase_b_real_vllm_runner_encode_no_double_bos_to_phase_c_eval(
     assert eval_rep["delta_leak_by_decoder"]["tisch"]["n_unseen_t_cell_contrasts"] == 2
     g24_resp = next(r for r in eval_rep["responder_separation_by_decoder"]["tisch"] if r["cohort_id"] == "GSE243013_vs_GSE154826")
     assert g24_resp["predictions_identical"] is True
+    assert g24_resp["unpaired_shared_donor"] is True
     assert np.isnan(g24_resp["auroc_pred_vs_obs"])
+
+
+def test_tier3_phase_c_six_decoders_tisch_slot_and_prior_only_exact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify TISCH_TASK_ONE_HOT uses oh[0], dead-slot bn0 passes, and all 6 Phase C decoders work."""
+    from cellgemma_lusc.decoder.expression_decoder import task_one_hot
+
+    run_mod = _load_script("run_tier3_clinical.py")
+    assert run_mod.TISCH_TASK_ONE_HOT == task_one_hot("unconditioned") == (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert list(run_mod.build_arg_parser().parse_args(["--phase", "eval"]).decoders) == [
+        "tisch",
+        "tisch_mean_global",
+        "tisch_prior_only",
+        "tahoe_mean_global",
+        "tahoe_prior_only",
+        "lusc_bulk",
+    ]
+
+    genes = [f"G{i}" for i in range(10)]
+    ctrl_base = normalize_cellgemma_log1p(np.linspace(1.0, 10.0, len(genes), dtype=np.float32))
+    obs_sig = np.array([0.6, 0.4, 0.2, 0.1, 0.0, 0.0, -0.1, -0.2, -0.4, -0.6], dtype=np.float32)
+
+    tier3_dir, out_a, out_b = tmp_path / "proc", tmp_path / "out_a", tmp_path / "out_b"
+    g24_recs = [
+        Tier3ContrastRecord("G24_P1_t_nk", "GSE243013_vs_GSE154826", "P1", "t_nk", "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "pCR", "10x", 40, 40, 2, 2, False, True),
+        Tier3ContrastRecord("G24_P2_t_nk", "GSE243013_vs_GSE154826", "P2", "t_nk", "cross_cohort_unpaired_untreated_vs_post_tx", "anti_pd1_chemo", "non-MPR", "10x", 40, 40, 2, 2, False, True),
+    ]
+    g24_ctrl = np.stack([ctrl_base, ctrl_base], axis=0)
+    g24_obs = np.stack([obs_sig, -0.5 * obs_sig], axis=0)
+    save_tier3_bundle(Tier3CohortBundle("GSE243013_vs_GSE154826", genes, g24_ctrl, g24_ctrl + g24_obs, g24_obs, g24_recs), tier3_dir)
+
+    g17_recs = [
+        Tier3ContrastRecord("G17_M1_t_nk", "GSE176021", "MD01-005", "t_nk", "normal_lung_to_tumor_pd1", "Nivolumab", "MPR", "10x", 40, 40, 2, 2, True, False),
+        Tier3ContrastRecord("G17_M2_t_nk", "GSE176021", "NY016-007", "t_nk", "normal_lung_to_tumor_pd1", "Nivolumab", "non-MPR", "10x", 40, 40, 2, 2, True, False),
+    ]
+    g17_ctrl = np.stack([ctrl_base, ctrl_base * 0.9], axis=0)
+    g17_obs = np.stack([obs_sig, -obs_sig], axis=0)
+    save_tier3_bundle(Tier3CohortBundle("GSE176021", genes, g17_ctrl, g17_ctrl + g17_obs, g17_obs, g17_recs), tier3_dir)
+
+    # Seed realistic dead oh[4..6] BatchNorm1d slots on mock pretrained tisch/tahoe decoders
+    def _make_pretrained(seed: int) -> ExpressionDecoder:
+        torch.manual_seed(seed)
+        d = ExpressionDecoder().eval()
+        with torch.no_grad():
+            d.bn0.running_mean.zero_()
+            d.bn0.running_var.fill_(1.0)
+            for s in (0, 1, 2, 3, 7):
+                d.bn0.running_mean[4 + s] = 0.2
+                d.bn0.running_var[4 + s] = 0.16
+            for dead in (4, 5, 6):
+                d.bn0.running_mean[4 + dead] = 0.0
+                d.bn0.running_var[4 + dead] = 0.0
+        return d
+
+    tisch_prior = {g: float(0.15 * v) for g, v in zip(genes, obs_sig)}
+    tahoe_prior = {g: float(0.08 * v) for g, v in zip(genes, obs_sig)}
+    lusc_dir = save_decoder(_make_pretrained(9), tmp_path / "lusc_ckpt", mean_delta_global={g: -0.02 for g in genes})
+
+    def _fake_load(name: str, **kw):
+        if name == "tisch":
+            return _make_pretrained(1), tisch_prior
+        if name == "tahoe":
+            return _make_pretrained(2), tahoe_prior
+        raise AssertionError(f"Unexpected decoder {name!r}")
+
+    monkeypatch.setattr(run_mod, "load_pretrained_decoder", _fake_load)
+
+    # Run A with Stage 1 residuals; Run B with completely opposite Stage 1 residuals -> prior_only must be identical!
+    for out_dir, gen_txt in ((out_a, "+G0 +G1 -G8 -G9"), (out_b, "+G8 +G9 -G0 -G1")):
+        store = JsonlCheckpointStore(out_dir / "tier3_generations.jsonl")
+        for cid in ("G24_P1_t_nk", "G24_P2_t_nk", "G17_M1_t_nk", "G17_M2_t_nk"):
+            store.append({"prompt_id": cid, "contrast_id": cid, "generations": [gen_txt, gen_txt], "is_truncated": [False, False]})
+
+    rep_a = run_mod.run_phase_eval(
+        run_mod.build_arg_parser().parse_args([
+            "--phase", "eval", "--tier3-dir", str(tier3_dir), "--out-dir", str(out_a),
+            "--lusc-bulk-decoder-dir", str(lusc_dir), "--seed", "42",
+        ])
+    )
+    rep_b = run_mod.run_phase_eval(
+        run_mod.build_arg_parser().parse_args([
+            "--phase", "eval", "--tier3-dir", str(tier3_dir), "--out-dir", str(out_b),
+            "--decoders", "tisch_prior_only", "tahoe_prior_only", "mean_global", "--seed", "42",
+        ])
+    )
+
+    assert rep_a["decoders"] == [
+        "tisch", "tisch_mean_global", "tisch_prior_only", "tahoe_mean_global", "tahoe_prior_only", "lusc_bulk",
+    ]
+    for dec in rep_a["decoders"]:
+        s = rep_a["decoder_summaries"][dec]
+        assert np.isfinite(s["unseen_mean_mse"]) and s["unseen_mean_mse"] >= 0.0
+
+    # Prior-only baselines ignore Stage 1 generations and match exact clamped prior delta
+    for prior_dec, prior_map in (("tisch_prior_only", tisch_prior), ("tahoe_prior_only", tahoe_prior)):
+        assert rep_a["decoder_summaries"][prior_dec]["unseen_mean_pearson"] == pytest.approx(
+            rep_b["decoder_summaries"][prior_dec]["unseen_mean_pearson"], abs=1e-7
+        )
+        prior_vec = np.asarray([prior_map[g] for g in genes], dtype=np.float32)
+        expected_delta = (np.maximum(0.0, ctrl_base + prior_vec) - ctrl_base).astype(np.float32)
+        expected_mse = float(np.mean((expected_delta - obs_sig) ** 2))
+        row_p1 = next(
+            m for m in rep_a["per_contrast_metrics"]
+            if m["decoder_name"] == prior_dec and m["contrast_id"] == "G24_P1_t_nk"
+        )
+        assert row_p1["mse_delta"] == pytest.approx(expected_mse, abs=1e-6)
+
+
+def test_responder_separation_unpaired_shared_donor_guard_vs_paired_gse176021(tmp_path: Path):
+    """Unpaired shared-donor cohorts (e.g. GSE207422 P01) return NaN AUROC even with MC noise; paired GSE176021 stays finite."""
+    rng = np.random.default_rng(19)
+    sig = np.array([1, 1, 1, 0.5, 0.5, -0.5, -0.5, -1, -1, -1], dtype=np.float32)
+    obs = np.stack([
+        # GSE207422 unpaired (all share pre-Tx donor P01)
+        +1.1 * sig, +0.9 * sig, -1.0 * sig, -0.8 * sig,
+        # Explicit control_patient_id shared-donor cohort without "unpaired" in contrast_type
+        +1.0 * sig, +0.8 * sig, -0.9 * sig, -1.1 * sig,
+        # GSE176021 genuinely paired (distinct patient-matched normal baselines)
+        +1.2 * sig, +0.9 * sig, -1.1 * sig, -0.9 * sig,
+    ], axis=0)
+    # Give every cohort varying predictions (simulating Monte Carlo resampling noise on GSE207422)
+    preds = obs * 0.85 + rng.normal(0.0, 0.05, size=obs.shape).astype(np.float32)
+
+    manifest = [
+        {"contrast_id": "G20_P03", "cohort_id": "GSE207422", "patient_id": "P03", "compartment": "whole_tme", "contrast_type": "unpaired_pre_vs_post_chemo_io", "treatment_arm": "anti_pd1_chemo", "response_label": "MPR", "is_leakage_control": False, "is_primary_chemo_io": True, "notes": "control=P01(BD_immune01);treated=P03(BD_immune03)"},
+        {"contrast_id": "G20_P14", "cohort_id": "GSE207422", "patient_id": "P14", "compartment": "whole_tme", "contrast_type": "unpaired_pre_vs_post_chemo_io", "treatment_arm": "anti_pd1_chemo", "response_label": "MPR", "is_leakage_control": False, "is_primary_chemo_io": True, "notes": "control=P01(BD_immune01);treated=P14(BD_immune14)"},
+        {"contrast_id": "G20_P07", "cohort_id": "GSE207422", "patient_id": "P07", "compartment": "whole_tme", "contrast_type": "unpaired_pre_vs_post_chemo_io", "treatment_arm": "anti_pd1_chemo", "response_label": "NMPR", "is_leakage_control": False, "is_primary_chemo_io": True, "notes": "control=P01(BD_immune01);treated=P07(BD_immune07)"},
+        {"contrast_id": "G20_P09", "cohort_id": "GSE207422", "patient_id": "P09", "compartment": "whole_tme", "contrast_type": "unpaired_pre_vs_post_chemo_io", "treatment_arm": "anti_pd1_chemo", "response_label": "NMPR", "is_leakage_control": False, "is_primary_chemo_io": True, "notes": "control=P01(BD_immune01);treated=P09(BD_immune09)"},
+        {"contrast_id": "SH_1", "cohort_id": "SHARED_CTRL_COHORT", "patient_id": "S1", "compartment": "t_nk", "contrast_type": "pre_vs_post", "treatment_arm": "anti_pd1_chemo", "response_label": "MPR", "is_leakage_control": False, "is_primary_chemo_io": True, "control_patient_id": "P01"},
+        {"contrast_id": "SH_2", "cohort_id": "SHARED_CTRL_COHORT", "patient_id": "S2", "compartment": "t_nk", "contrast_type": "pre_vs_post", "treatment_arm": "anti_pd1_chemo", "response_label": "MPR", "is_leakage_control": False, "is_primary_chemo_io": True, "control_patient_id": "P01"},
+        {"contrast_id": "SH_3", "cohort_id": "SHARED_CTRL_COHORT", "patient_id": "S3", "compartment": "t_nk", "contrast_type": "pre_vs_post", "treatment_arm": "anti_pd1_chemo", "response_label": "NMPR", "is_leakage_control": False, "is_primary_chemo_io": True, "control_patient_id": "P01"},
+        {"contrast_id": "SH_4", "cohort_id": "SHARED_CTRL_COHORT", "patient_id": "S4", "compartment": "t_nk", "contrast_type": "pre_vs_post", "treatment_arm": "anti_pd1_chemo", "response_label": "NMPR", "is_leakage_control": False, "is_primary_chemo_io": True, "control_patient_id": "P01"},
+        {"contrast_id": "G17_1", "cohort_id": "GSE176021", "patient_id": "MD01-005", "compartment": "t_nk", "contrast_type": "normal_lung_to_tumor_pd1", "treatment_arm": "Nivolumab", "response_label": "MPR", "is_leakage_control": True, "is_primary_chemo_io": False, "notes": "normal_gsms=GSM1; tumor_gsms=GSM2"},
+        {"contrast_id": "G17_2", "cohort_id": "GSE176021", "patient_id": "MD043-008", "compartment": "t_nk", "contrast_type": "normal_lung_to_tumor_pd1", "treatment_arm": "Nivolumab", "response_label": "MPR", "is_leakage_control": True, "is_primary_chemo_io": False, "notes": "normal_gsms=GSM3; tumor_gsms=GSM4"},
+        {"contrast_id": "G17_3", "cohort_id": "GSE176021", "patient_id": "MD043-006", "compartment": "t_nk", "contrast_type": "normal_lung_to_tumor_pd1", "treatment_arm": "Nivolumab", "response_label": "Non-MPR", "is_leakage_control": True, "is_primary_chemo_io": False, "notes": "normal_gsms=GSM5; tumor_gsms=GSM6"},
+        {"contrast_id": "G17_4", "cohort_id": "GSE176021", "patient_id": "NY016-007", "compartment": "t_nk", "contrast_type": "normal_lung_to_tumor_pd1", "treatment_arm": "Nivolumab", "response_label": "Non-MPR", "is_leakage_control": True, "is_primary_chemo_io": False, "notes": "normal_gsms=GSM7; tumor_gsms=GSM8"},
+    ]
+
+    rep = evaluate_tier3_multi_decoder({"tisch": preds}, obs, manifest, out_dir=tmp_path / "eval_out", n_bootstrap=50, seed=42)
+    by_cohort = {r["cohort_id"]: r for r in rep["responder_separation_by_decoder"]["tisch"]}
+
+    # GSE207422 & SHARED_CTRL_COHORT: varying preds (predictions_identical=False), but unpaired_shared_donor=True -> NaN AUROC & d
+    for cohort_key in ("GSE207422", "SHARED_CTRL_COHORT"):
+        row = by_cohort[cohort_key]
+        assert row["predictions_identical"] is False
+        assert row["unpaired_shared_donor"] is True
+        assert np.isnan(row["auroc_pred_vs_obs"])
+        assert np.isnan(row["cohens_d_response_signature"])
+        assert np.isfinite(row["mean_pearson_responders"])
+        assert np.isfinite(row["mean_pearson_non_responders"])
+
+    # GSE176021 genuinely paired: unpaired_shared_donor=False -> finite AUROC & Cohen's d
+    g17 = by_cohort["GSE176021"]
+    assert g17["predictions_identical"] is False
+    assert g17["unpaired_shared_donor"] is False
+    assert g17["auroc_pred_vs_obs"] == pytest.approx(1.0)
+    assert np.isfinite(g17["cohens_d_response_signature"]) and g17["cohens_d_response_signature"] > 1.0
+
+    # CSV explicitly contains unpaired_shared_donor column
+    csv_df = pd.read_csv(tmp_path / "eval_out" / "tier3_responder_separation.csv")
+    assert "unpaired_shared_donor" in csv_df.columns
+

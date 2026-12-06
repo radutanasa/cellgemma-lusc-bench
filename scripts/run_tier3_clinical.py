@@ -28,10 +28,11 @@ from cellgemma_lusc.data.tier3_clinical import (  # noqa: E402
     normalize_tier3_cohort_name,
 )
 from cellgemma_lusc.decoder.expression_decoder import (  # noqa: E402
-    TASK_ONE_HOT,
     ExpressionDecoder,
     load_pretrained_decoder,
     reconstruct_expression,
+    task_one_hot,
+    validate_decoder_task_one_hot,
 )
 from cellgemma_lusc.decoder.lusc_bulk_decoder import atomic_write_json  # noqa: E402
 from cellgemma_lusc.decoder.pretrained_sweep import PRETRAINED_SWEEP_DECODERS  # noqa: E402
@@ -52,8 +53,16 @@ from cellgemma_lusc.prompts.tier3_prompts import (  # noqa: E402
     load_tier3_prompts_jsonl,
 )
 
-TISCH_TASK_ONE_HOT: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-MEAN_GLOBAL_TASK_ONE_HOT: tuple[float, ...] = tuple(TASK_ONE_HOT["mean_global"])
+TISCH_TASK_ONE_HOT: tuple[float, ...] = task_one_hot("unconditioned")
+MEAN_GLOBAL_TASK_ONE_HOT: tuple[float, ...] = task_one_hot("mean_global")
+DEFAULT_PHASE_C_DECODERS: tuple[str, ...] = (
+    "tisch",
+    "tisch_mean_global",
+    "tisch_prior_only",
+    "tahoe_mean_global",
+    "tahoe_prior_only",
+    "lusc_bulk",
+)
 _SEED_SUFFIX_RE = re.compile(r"__s\d+$")
 
 
@@ -66,7 +75,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hf-cache-dir", type=Path, default=Path("/content/hf_cache"), help="HF local cache dir.")
     parser.add_argument("--model-id", default=os.environ.get("CELLGEMMA_MODEL_ID", DEFAULT_MODEL_ID), help="HF model ID.")
     parser.add_argument("--cohorts", nargs="+", default=None, help="Optional cohort subset filter.")
-    parser.add_argument("--decoders", nargs="+", default=["tisch", "mean_global", "lusc_bulk"], help="Eval decoders.")
+    parser.add_argument(
+        "--decoders",
+        nargs="+",
+        default=list(DEFAULT_PHASE_C_DECODERS),
+        help=(
+            "Eval decoders (default: tisch tisch_mean_global tisch_prior_only "
+            "tahoe_mean_global tahoe_prior_only lusc_bulk; legacy alias 'mean_global' -> tahoe_mean_global)."
+        ),
+    )
     parser.add_argument("--lusc-bulk-decoder-dir", type=Path, default=None, help="Optional Tier 2 calibrated safetensors dir.")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="Max generated tokens (default: 8192).")
     parser.add_argument("--temperature", type=float, default=0.7, help="Sampling temperature (default: 0.7).")
@@ -437,7 +454,8 @@ def _load_generations_by_contrast(path: Path) -> dict[str, list[tuple[str, bool]
 
 def _resolve_decoder_spec(
     name: str, args: argparse.Namespace, hf_token: str | None
-) -> tuple[ExpressionDecoder, Mapping[str, float], str, Sequence[float]] | None:
+) -> tuple[ExpressionDecoder | None, Mapping[str, float], str, Sequence[float] | None, bool] | None:
+    """Resolve a Phase C decoder spec -> `(decoder, mean_deltas, prior_mode, task_oh, is_prior_only)`."""
     key = str(name).strip().lower()
     if key == "lusc_bulk":
         dec = load_optional_lusc_bulk_decoder(args.lusc_bulk_decoder_dir, device="cpu")
@@ -447,19 +465,42 @@ def _resolve_decoder_spec(
         base_dir = Path(args.lusc_bulk_decoder_dir)
         md_path = (base_dir if base_dir.is_dir() else base_dir.parent) / "mean_delta_global.json"
         md = json.loads(md_path.read_text(encoding="utf-8")) if md_path.is_file() else {}
-        return dec, {str(k).upper(): float(v) for k, v in md.items()}, "mean_global", MEAN_GLOBAL_TASK_ONE_HOT
+        validate_decoder_task_one_hot(dec, MEAN_GLOBAL_TASK_ONE_HOT)
+        return dec, {str(k).upper(): float(v) for k, v in md.items()}, "mean_global", MEAN_GLOBAL_TASK_ONE_HOT, False
     if key == "tisch":
         try:
             dec, md = load_pretrained_decoder("tisch", model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
         except Exception:
-            print("[tier3-eval] decoders/tisch unavailable; falling back to tahoe weights with TISCH slot 6", flush=True)
+            print("[tier3-eval] decoders/tisch unavailable; falling back to tahoe weights with unconditioned slot 0", flush=True)
             dec, md = load_pretrained_decoder("tahoe", model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
-        return dec.to("cpu").eval(), md, "unconditioned", TISCH_TASK_ONE_HOT
-    hf_name = "tahoe" if key == "mean_global" else key
-    if hf_name not in PRETRAINED_SWEEP_DECODERS:
-        raise ValueError(f"Unsupported decoder {name!r}; expected tisch, mean_global, lusc_bulk, or {PRETRAINED_SWEEP_DECODERS}.")
-    dec, md = load_pretrained_decoder(hf_name, model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
-    return dec.to("cpu").eval(), md, "mean_global", MEAN_GLOBAL_TASK_ONE_HOT
+        dec = dec.to("cpu").eval()
+        validate_decoder_task_one_hot(dec, TISCH_TASK_ONE_HOT)
+        return dec, md, "unconditioned", TISCH_TASK_ONE_HOT, False
+    if key == "tisch_mean_global":
+        dec, md = load_pretrained_decoder("tisch", model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
+        dec = dec.to("cpu").eval()
+        validate_decoder_task_one_hot(dec, MEAN_GLOBAL_TASK_ONE_HOT)
+        return dec, md, "mean_global", MEAN_GLOBAL_TASK_ONE_HOT, False
+    if key == "tisch_prior_only":
+        _, md = load_pretrained_decoder("tisch", model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
+        return None, md, "prior_only", None, True
+    if key in ("tahoe_mean_global", "mean_global"):
+        dec, md = load_pretrained_decoder("tahoe", model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
+        dec = dec.to("cpu").eval()
+        validate_decoder_task_one_hot(dec, MEAN_GLOBAL_TASK_ONE_HOT)
+        return dec, md, "mean_global", MEAN_GLOBAL_TASK_ONE_HOT, False
+    if key == "tahoe_prior_only":
+        _, md = load_pretrained_decoder("tahoe", model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
+        return None, md, "prior_only", None, True
+    if key not in PRETRAINED_SWEEP_DECODERS:
+        raise ValueError(
+            f"Unsupported decoder {name!r}; expected one of {DEFAULT_PHASE_C_DECODERS}, "
+            f"'mean_global' (alias), or {PRETRAINED_SWEEP_DECODERS}."
+        )
+    dec, md = load_pretrained_decoder(key, model_id=args.model_id, cache_dir=str(args.hf_cache_dir), hf_token=hf_token)
+    dec = dec.to("cpu").eval()
+    validate_decoder_task_one_hot(dec, MEAN_GLOBAL_TASK_ONE_HOT)
+    return dec, md, "mean_global", MEAN_GLOBAL_TASK_ONE_HOT, False
 
 
 def _load_tier3_bundles(tier3_dir: Path, allowed: set[str] | None) -> list[Tier3CohortBundle]:
@@ -510,22 +551,29 @@ def run_phase_eval(args: argparse.Namespace) -> dict[str, Any]:
     for dec_name in args.decoders:
         if (spec := _resolve_decoder_spec(dec_name, args, hf_token)) is None:
             continue
-        decoder, mean_deltas, prior_mode, task_one_hot = spec
+        decoder, mean_deltas, prior_mode, task_oh, is_prior_only = spec
         mean_vecs = [np.asarray([float(mean_deltas.get(str(g).strip().upper(), 0.0)) for g in b.gene_names], dtype=np.float32) for b in bundles]
         pred_mat = np.full((n_rows, n_union), np.nan, dtype=np.float32)
         valids, truncs = [], []
         for row_i, (b_i, r_i, _, samples) in enumerate(eval_items):
             b, ctrl = bundles[b_i], bundles[b_i].control_expr[r_i]
+            src_i, dst_i = col_maps[b_i]
+            if is_prior_only:
+                prior_lfc = (np.maximum(0.0, ctrl + mean_vecs[b_i]) - ctrl).astype(np.float32)
+                pred_mat[row_i, dst_i] = prior_lfc[src_i]
+                valids.append(len(samples))
+                truncs.append(float(np.mean([float(t) for _, t in samples])))
+                continue
+            assert decoder is not None
             base = (
                 ctrl
                 if prior_mode == "unconditioned"
                 else np.maximum(0.0, ctrl + mean_vecs[b_i]).astype(np.float32)
             )
             lfcs = [
-                reconstruct_expression(txt, b.gene_names, ctrl, base, decoder, prior_mode=prior_mode, task_one_hot=task_one_hot, is_truncated=is_t, device="cpu")[1]
+                reconstruct_expression(txt, b.gene_names, ctrl, base, decoder, prior_mode=prior_mode, task_one_hot=task_oh, is_truncated=is_t, device="cpu")[1]
                 for txt, is_t in samples
             ]
-            src_i, dst_i = col_maps[b_i]
             pred_mat[row_i, dst_i] = np.mean(np.stack(lfcs, axis=0), axis=0)[src_i]
             valids.append(len(lfcs))
             truncs.append(float(np.mean([float(t) for _, t in samples])))
@@ -542,11 +590,16 @@ def run_phase_eval(args: argparse.Namespace) -> dict[str, Any]:
     atomic_write_json(eval_summary_path, report)
 
     print("\n[tier3-eval] Multi-Decoder Summary", flush=True)
-    print(f"{'Decoder':<14} {'Unseen r':>9} {'Unseen T r':>11} {'Leak T r':>9} {'Delta_leak':>11} {'Resp AUROC':>11}", flush=True)
+    print(
+        f"{'Decoder':<18} {'Unseen r':>9} {'Unseen t_nk':>11} {'Leak 176021':>11} "
+        f"{'Delta_leak [95% CI]':>27} {'Unseen MSE':>11}",
+        flush=True,
+    )
     for dec_name, s in report["decoder_summaries"].items():
+        ci_str = f"{s['delta_leak_pearson']:+.4f} [{s['delta_leak_ci_low']:+.4f}, {s['delta_leak_ci_high']:+.4f}]"
         print(
-            f"{dec_name:<14} {s['unseen_mean_pearson']:>9.4f} {s['unseen_t_nk_mean_pearson']:>11.4f} "
-            f"{s['leakage_t_nk_mean_pearson']:>9.4f} {s['delta_leak_pearson']:>11.4f} {s['mean_responder_auroc']:>11.4f}",
+            f"{dec_name:<18} {s['unseen_mean_pearson']:>9.4f} {s['unseen_t_nk_mean_pearson']:>11.4f} "
+            f"{s['leakage_t_nk_mean_pearson']:>11.4f} {ci_str:>27} {s['unseen_mean_mse']:>11.5f}",
             flush=True,
         )
     print(f"[tier3-eval] Gate 5 passed={report['gate5_summary']['passed']} -> {eval_summary_path}", flush=True)
