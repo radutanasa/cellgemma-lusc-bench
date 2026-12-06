@@ -2,7 +2,7 @@
 
 Leakage-audited **Lung Squamous Cell Carcinoma (LUSC)** perturbation benchmark and assay-calibrated Stage 2 `ExpressionDecoder` toolkit for [`google/cellgemma-e4b`](https://huggingface.co/google/cellgemma-e4b).
 
-Full experimental design and leakage audit: [`docs/execution-plan.md`](docs/execution-plan.md).
+Documentation: [`docs/execution-plan.md`](docs/execution-plan.md) | [`docs/tier2-geo-audit.md`](docs/tier2-geo-audit.md) | [`docs/tier3-clinical-geo-audit.md`](docs/tier3-clinical-geo-audit.md)
 
 ## Benchmark Tiers & Status
 
@@ -33,7 +33,10 @@ cellgemma-lusc-bench/
 ├── LICENSE
 ├── README.md
 ├── pyproject.toml
-├── docs/execution-plan.md
+├── docs/
+│   ├── execution-plan.md                        # Benchmark specification, gates & verified results
+│   ├── tier2-geo-audit.md                       # Live NCBI GEO audit of all 18 Tier 2 studies
+│   └── tier3-clinical-geo-audit.md              # Live GEO & TISCH2 audit of Tier 3 clinical cohorts
 ├── configs/
 │   ├── datasets.yaml                            # Audited Tiers 1–3 cohorts, exclusions & metadata
 │   ├── inference.yaml                           # Table M.2 preambles, sampling & precision configs
