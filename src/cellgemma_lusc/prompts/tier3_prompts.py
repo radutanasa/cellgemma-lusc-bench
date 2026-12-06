@@ -28,9 +28,9 @@ import numpy as np
 from cellgemma_lusc.prompts.builder import (
     build_prompt,
     format_clinical_perturbation,
+    normalize_prior_mode,
     wrap_gemma4_turn,
 )
-from cellgemma_lusc.prompts.tier2_prompts import normalize_prior_mode
 
 TIER3_COHORTS: tuple[str, ...] = ("GSE207422", "GSE243013+GSE154826", "GSE243013", "GSE154826", "GSE176021")
 TIER3_IMMUNE_COMPARTMENTS: tuple[str, ...] = ("t_nk", "b_plasma", "myeloid")

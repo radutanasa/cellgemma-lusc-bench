@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cellgemma_lusc.data.tier3_common import (
     CANONICAL_COMPARTMENTS,
@@ -56,12 +56,9 @@ from cellgemma_lusc.data.tier3_gse243013_gse154826 import (
     parse_gse243013_metadata,
     stream_gse243013_transposed_mtx_gz,
 )
-from cellgemma_lusc.prompts.tier3_prompts import (
-    Tier3PromptRecord,
-    build_tier3_prompt_records,
-    compute_prompt_sha256,
-    save_tier3_prompts_jsonl,
-)
+
+if TYPE_CHECKING:
+    from cellgemma_lusc.prompts.tier3_prompts import Tier3PromptRecord
 
 DEFAULT_TIER3_COHORTS: tuple[str, ...] = ("GSE207422", "GSE243013_GSE154826", "GSE176021")
 
@@ -97,6 +94,12 @@ def rebuild_tier3_prompts_from_bundles(
     Skips all raw GEO downloads and scRNA processing; completes in seconds and prints total
     contrasts vs unique SHA-256 deduplicated prompts per cohort.
     """
+    from cellgemma_lusc.prompts.tier3_prompts import (
+        build_tier3_prompt_records,
+        compute_prompt_sha256,
+        save_tier3_prompts_jsonl,
+    )
+
     out_path = Path(out_dir)
     allowed: set[str] | None = None
     if cohorts is not None:
@@ -219,6 +222,11 @@ def prepare_tier3_clinical_cohorts(
     include_response_in_prompt: bool = False,
 ) -> dict[str, Any]:
     """Load requested Tier 3 cohorts, save atomic bundles & prompts JSONL, and run Gate 5 QC."""
+    from cellgemma_lusc.prompts.tier3_prompts import (
+        build_tier3_prompt_records,
+        save_tier3_prompts_jsonl,
+    )
+
     raw_path = Path(raw_dir)
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)

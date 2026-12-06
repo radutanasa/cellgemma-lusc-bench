@@ -6,6 +6,7 @@ import gzip
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tarfile
 import types
@@ -712,3 +713,33 @@ def test_prepare_tier3_rebuild_prompts_only_and_phase_b_sha256_dedup_resume(tmp_
     assert len(runner_calls) == 1  # unchanged!
     assert inf_summary2["n_unique_pending_run"] == 0
     assert inf_summary2["n_completed"] == 5
+
+
+def test_tier3_cold_start_subprocess_imports_no_circular_import():
+    """Verify fresh Python processes can import Tier 3 modules and CLI scripts in any order."""
+    import_checks = [
+        "from cellgemma_lusc.prompts.tier3_prompts import is_prompt_record_outcome_blind, load_tier3_prompts_jsonl",
+        "import cellgemma_lusc.prompts.tier2_prompts",
+        "import cellgemma_lusc.prompts",
+        "import cellgemma_lusc.data.tier3_clinical",
+        "import cellgemma_lusc.evaluation.tier3_clinical_eval",
+    ]
+    for stmt in import_checks:
+        res = subprocess.run(
+            [sys.executable, "-c", stmt],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"Cold-start import failed for {stmt!r}:\n{res.stderr}"
+
+    for script_rel in ("scripts/prepare_tier3_clinical.py", "scripts/run_tier3_clinical.py"):
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / script_rel), "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"CLI --help failed for {script_rel}:\n{res.stderr}"

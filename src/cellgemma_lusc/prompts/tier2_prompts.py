@@ -23,11 +23,15 @@ from cellgemma_lusc.data.geo_lusc import Tier2ContrastRecord, Tier2LUSCBundle
 from cellgemma_lusc.data.l1000_hcc15 import L1000HCC15AuditBundle
 from cellgemma_lusc.features.perturbations import resolve_drug_smiles
 from cellgemma_lusc.prompts.builder import (
+    PRIOR_MODE_ALIASES as PRIOR_MODE_ALIASES,
+)
+from cellgemma_lusc.prompts.builder import (
     build_prompt,
     format_cytokine_perturbation,
     format_drug_combination,
     format_drug_perturbation,
     format_genetic_perturbation,
+    normalize_prior_mode,
 )
 
 # Canonical Paper #3 Tier 2 evaluation strata (strictly separating quarantined HCC15 L1000)
@@ -57,27 +61,7 @@ VALID_SCALING_VIEWS: frozenset[str] = frozenset(
     {"raw_log2cpm", "log1p_cp10k", "tahoe_depth_S1543", "replogle_depth_S12142"}
 )
 
-# Prior mode alias normalization to builder.py keys
-PRIOR_MODE_ALIASES: dict[str, str] = {
-    "mean_global": "mean_global",
-    "no_prior": "unconditioned",
-    "unconditioned": "unconditioned",
-    "mean_pert": "mean_perturbation",
-    "mean_perturbation": "mean_perturbation",
-    "mean_cell_line": "mean_cell_line",
-}
-
 _CONC_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(nm|um|µm|μm|mm)", re.IGNORECASE)
-
-
-def normalize_prior_mode(prior_mode: str) -> str:
-    """Normalize user-facing prior aliases (`no_prior`, `mean_pert`) to `builder.py` keys."""
-    key = str(prior_mode).strip().lower()
-    if key not in PRIOR_MODE_ALIASES:
-        raise ValueError(
-            f"Unsupported prior_mode {prior_mode!r}. Expected one of {sorted(PRIOR_MODE_ALIASES)}."
-        )
-    return PRIOR_MODE_ALIASES[key]
 
 
 def assign_tier2_eval_stratum(record: Tier2ContrastRecord) -> str:

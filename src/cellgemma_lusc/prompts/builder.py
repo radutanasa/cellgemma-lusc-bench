@@ -42,6 +42,26 @@ PRIOR_LABELS: dict[str, str | None] = {
     "unconditioned": None,
 }
 
+# Prior mode alias normalization to builder.py keys
+PRIOR_MODE_ALIASES: dict[str, str] = {
+    "mean_global": "mean_global",
+    "no_prior": "unconditioned",
+    "unconditioned": "unconditioned",
+    "mean_pert": "mean_perturbation",
+    "mean_perturbation": "mean_perturbation",
+    "mean_cell_line": "mean_cell_line",
+}
+
+
+def normalize_prior_mode(prior_mode: str) -> str:
+    """Normalize user-facing prior aliases (`no_prior`, `mean_pert`) to `builder.py` keys."""
+    key = str(prior_mode).strip().lower()
+    if key not in PRIOR_MODE_ALIASES:
+        raise ValueError(
+            f"Unsupported prior_mode {prior_mode!r}. Expected one of {sorted(PRIOR_MODE_ALIASES)}."
+        )
+    return PRIOR_MODE_ALIASES[key]
+
 
 def canonicalize_smiles(smiles: str) -> str:
     """Return RDKit canonical SMILES when rdkit is installed, else stripped input."""
