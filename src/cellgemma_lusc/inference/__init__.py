@@ -8,6 +8,7 @@ from cellgemma_lusc.inference.hf_quant_runner import (
     build_hf_quant_generate_kwargs,
     build_quantization_load_kwargs,
     resolve_nf4_compute_dtype,
+    resolve_prompt_batch_size,
     run_hf_quant_inference,
 )
 from cellgemma_lusc.inference.parser import (
@@ -29,5 +30,6 @@ __all__ = [
     "detect_truncation",
     "parse_residual_genes",
     "resolve_nf4_compute_dtype",
+    "resolve_prompt_batch_size",
     "run_hf_quant_inference",
 ]

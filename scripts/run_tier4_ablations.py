@@ -23,6 +23,7 @@ Phases (`--phase`):
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import importlib
 import json
@@ -722,6 +723,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--topk-grid", type=int, nargs="+", default=list(DEFAULT_TOPK_GRID))
     parser.add_argument("--quant-num-repeats", type=int, default=3, help="Repeats M per prompt in HF quant phase (default: 3).")
     parser.add_argument("--quant-batch-size", type=int, default=3, help="Batched num_return_sequences in HF quant phase (default: 3, auto OOM fallback to 1).")
+    parser.add_argument("--quant-prompt-batch-size", type=int, default=0, help="Cross-prompt batch size for HF quant phase (0=auto: 4 on L4 >=20 GiB SM>=8.0, 1 on T4).")
     parser.add_argument("--t4-probe-max-tokens", type=int, default=64, help="Max new tokens for the fast 2-minute T4 hardware fit probe (default: 64).")
     parser.add_argument("--bnb-4bit-compute-dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto", help="NF4 compute dtype (auto: float32 on T4 SM<8.0 to avoid Gemma 4 fp16 overflow, bfloat16 on L4+).")
     parser.add_argument("--int8-backend", choices=("auto", "torchao", "bnb"), default="auto", help="8-bit backend (auto: prefers torchao Int8WeightOnlyConfig in bfloat16 to avoid LLM.int8 fp16 overflow).")
@@ -940,6 +942,7 @@ def _run_quant_precisions(
             max_new_tokens=int(args.max_new_tokens),
             num_repeats=int(args.quant_num_repeats),
             batch_size=int(args.quant_batch_size),
+            prompt_batch_size=1 if is_t4_run else int(getattr(args, "quant_prompt_batch_size", 0)),
             cache_dir=str(args.hf_cache_dir),
             seed=int(args.seed),
             bnb_4bit_compute_dtype=str(getattr(args, "bnb_4bit_compute_dtype", "auto")),
@@ -1030,6 +1033,7 @@ def run_phase_t4_probe(args: argparse.Namespace) -> dict[str, Any]:
                 max_new_tokens=max_toks,
                 num_repeats=1,
                 batch_size=1,
+                prompt_batch_size=1,
                 cache_dir=str(args.hf_cache_dir),
                 seed=int(args.seed),
                 bnb_4bit_compute_dtype=str(getattr(args, "bnb_4bit_compute_dtype", "auto")),
@@ -1491,18 +1495,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.phase == "sensitivity_l4":
         run_phase_sensitivity_l4(args)
     elif args.phase == "l4_all":
+        # Run fast vLLM sensitivity_l4 (~12-18 min) FIRST, release GPU cleanly, then run batched quant_l4
         orig_unassign = bool(args.auto_unassign)
         args.auto_unassign = False
-        run_phase_quant_l4(args)
-        args.auto_unassign = orig_unassign
         run_phase_sensitivity_l4(args)
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        args.auto_unassign = orig_unassign
+        run_phase_quant_l4(args)
     elif args.phase == "eval_cpu":
         run_phase_eval_cpu(args)
     else:
         run_phase_posthoc_cpu(args)
         run_phase_t4_probe(args)
-        run_phase_quant_l4(args)
         run_phase_sensitivity_l4(args)
+        gc.collect()
+        run_phase_quant_l4(args)
         run_phase_eval_cpu(args)
     return 0
 

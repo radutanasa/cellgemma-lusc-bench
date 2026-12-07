@@ -42,6 +42,7 @@ from cellgemma_lusc.inference.hf_quant_runner import (
     HFQuantConfig,
     build_quantization_load_kwargs,
     resolve_nf4_compute_dtype,
+    resolve_prompt_batch_size,
     run_hf_quant_inference,
 )
 
@@ -325,6 +326,145 @@ def test_hf_quant_runner_batched_repeats_resume_and_graceful_oom_handling(
     assert oom_bug is None
     assert "p1" in res_bug and len(res_bug["p1"]["generations"]) == 3
     assert bug_model.seen_num_return_sequences == [3, 1, 1, 1]
+
+
+def test_hf_quant_cross_prompt_batching_left_pad_strip_oom_halving_and_resume(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """Verify left-padded cross-prompt batching, pad-stripped token counts, 4->2->1 OOM halving, and resume."""
+    assert resolve_prompt_batch_size(0, hw_info={"cuda_available": True, "total_vram_gb": 22.0, "compute_capability": [8, 9]}) == 4
+    assert resolve_prompt_batch_size(0, hw_info={"cuda_available": True, "total_vram_gb": 14.7, "compute_capability": [7, 5]}) == 1
+    assert resolve_prompt_batch_size(2, hw_info={"cuda_available": False, "total_vram_gb": 0.0, "compute_capability": None}) == 2
+
+    class _VarLenLeftPadTokenizer:
+        bos_token_id = 2
+        eos_token_id = 1
+        pad_token_id = 0
+        padding_side = "right"
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return 107 if tok == "<turn|>" else -1
+
+        def __call__(self, texts: list[str], return_tensors: str = "pt", padding: bool = True, add_special_tokens: bool = False):
+            # Variable-length prompt encoding using real left-padding when padding_side == "left"
+            assert self.padding_side == "left"
+            raw_seqs = [[self.bos_token_id] + [20 + (i % 50) for i in range(len(t.split()))] for t in texts]
+            max_l = max(len(s) for s in raw_seqs)
+            padded = [[self.pad_token_id] * (max_l - len(s)) + s for s in raw_seqs]
+            return {"input_ids": torch.tensor(padded, dtype=torch.long)}
+
+        def decode(self, token_ids: Any, skip_special_tokens: bool = True) -> str:
+            vals = token_ids.tolist() if hasattr(token_ids, "tolist") else list(token_ids)
+            return " ".join(f"+G{int(v) % 12}" for v in vals if int(v) not in (0, 1, 107))
+
+    class _VarOutBatchModel(torch.nn.Module):
+        def __init__(self, *, oom_above_pbs: int | None = None) -> None:
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.seen_prompt_batch_sizes: list[int] = []
+            self.oom_above_pbs = oom_above_pbs
+
+        def generate(self, input_ids: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+            b_size = int(input_ids.shape[0])
+            n_ret = int(kwargs.get("num_return_sequences", 1))
+            self.seen_prompt_batch_sizes.append(b_size)
+            if self.oom_above_pbs is not None and b_size > self.oom_above_pbs:
+                raise RuntimeError("CUDA out of memory during batched prefill")
+            # Emit distinct lengths per prompt & repeat, padded with <turn|>=107 then <pad>=0
+            max_gen = 8
+            rows = []
+            for p_i in range(b_size):
+                for r_j in range(n_ret):
+                    true_len = 2 + (p_i % 3) + (r_j % 2)  # 2..5 real tokens
+                    tok_base = 30 + p_i * 3 + r_j
+                    real_toks = [tok_base + k for k in range(true_len)]
+                    tail = [107] + [0] * (max_gen - true_len - 1)
+                    rows.append(torch.cat([input_ids[p_i], torch.tensor(real_toks + tail, dtype=torch.long)]))
+            return torch.stack(rows, dim=0)
+
+    tok = _VarLenLeftPadTokenizer()
+    items = [
+        {"prompt_id": f"pr{i}", "item_id": f"item_{i}", "prompt": "Source: " + " ".join(f"G{j}" for j in range(i + 2)) + "\nTarget: "}
+        for i in range(6)
+    ]
+    ckpt = tmp_path / "batched_resume.jsonl"
+    # Pre-seed 2 already-completed prompts (simulating Radu's saved T4 rows)
+    store_seed = JsonlCheckpointStore(ckpt)
+    for pre_i in range(2):
+        store_seed.append({"prompt_id": f"pr{pre_i}", "generations": ["+G0", "+G1"], "generated_tokens": [1, 1], "is_truncated": [False, False]})
+
+    # Run remaining 4 prompts with prompt_batch_size=4 that OOMs above 2 -> halves 4 -> 2 and persists at 2!
+    model = _VarOutBatchModel(oom_above_pbs=2)
+    cfg = HFQuantConfig(precision="nf4", num_repeats=2, batch_size=2, prompt_batch_size=4, max_new_tokens=8192)
+    runner = HFQuantCellGemmaRunner(
+        cfg,
+        model=model,
+        tokenizer=tok,
+        vram_probe=lambda: {"peak_vram_allocated_gb": 16.5, "peak_vram_reserved_gb": 17.2},
+    )
+    res = runner.run(items, ckpt)
+    logs = capsys.readouterr().out
+
+    assert tok.padding_side == "right"  # original padding_side cleanly restored!
+    assert set(res.keys()) == {f"pr{i}" for i in range(6)}
+    assert model.seen_prompt_batch_sizes == [4, 2, 2]  # 4 OOMed -> halved to 2 -> persisted for both batches!
+    assert "batch=2 (4 seqs)" in logs and "prompts=item_2,item_3" in logs
+    # Verify exact pad-stripped token counts (prompt 0 in batch has true_len [2, 3]; prompt 1 has [3, 4])
+    assert res["pr2"]["generated_tokens"] == [2, 3]
+    assert res["pr3"]["generated_tokens"] == [3, 4]
+    assert res["pr2"]["prompt_batch_size_used"] == 2
+    # Pre-seeded T4 rows untouched
+    assert res["pr0"]["generations"] == ["+G0", "+G1"]
+
+
+def test_quantization_exact_matched_m_bf16_combinatorial_math():
+    """Verify exact C(M_bf16, M_quant) matched-M bf16 reference eliminates M=3 vs M=5 repeat confound."""
+    import itertools
+
+    genes = [f"G{i}" for i in range(12)]
+    dec = _make_trained_decoder(11)
+    ctrl = np.full((3, 12), 1.5, dtype=np.float32)
+    true_d = np.array([
+        [1.0, 0.8, 0.6, 0.2, 0.0, 0.0, 0.0, 0.0, -0.2, -0.6, -0.8, -1.0],
+        [0.9, 0.5, 0.4, 0.1, 0.0, 0.0, 0.0, 0.0, -0.1, -0.4, -0.5, -0.9],
+        [-0.8, -0.6, -0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.6, 0.8],
+    ], dtype=np.float32)
+
+    # 5 diverse repeats for bf16 (M=5) vs 3 repeats for nf4 (M=3) -> C(5, 3) = 10 exact subsets
+    bf16_gens = {
+        "d0": ["+G0 +G1 -G10 -G11", "+G0 +G2 -G9 -G11", "+G1 +G3 -G8 -G10", "+G0 -G11", "+G2 +G3 -G8 -G9"],
+        "d1": ["+G0 +G1 -G10 -G11", "+G1 +G2 -G9 -G10", "+G0 +G3 -G8 -G11", "+G1 -G10", "+G0 +G2 -G9 -G11"],
+        "d2": ["+G10 +G11 -G0 -G1", "+G9 +G11 -G0 -G2", "+G9 +G10 -G1 -G2", "+G11 -G0", "+G9 +G10 -G0 -G2"],
+    }
+    nf4_gens = {k: v[:3] for k, v in bf16_gens.items()}
+
+    ds_bf16 = TierEvalDataset(
+        tier_name="tier1", item_ids=["d0", "d1", "d2"], genes=genes, ctrl_expr=ctrl, base_expr=ctrl,
+        true_deltas=true_d, generations_by_id=bf16_gens, is_truncated_by_id={k: [False] * 5 for k in bf16_gens},
+        decoder=dec, prior_mode="mean_global", task_one_hot=task_one_hot("mean_global"), decoder_name="tahoe",
+    )
+    ds_nf4 = TierEvalDataset(
+        tier_name="tier1", item_ids=["d0", "d1", "d2"], genes=genes, ctrl_expr=ctrl, base_expr=ctrl,
+        true_deltas=true_d, generations_by_id=nf4_gens, is_truncated_by_id={k: [False] * 3 for k in nf4_gens},
+        decoder=dec, prior_mode="mean_global", task_one_hot=task_one_hot("mean_global"), decoder_name="tahoe",
+    )
+
+    q_rows = evaluate_quantization_ablation({"bf16": [ds_bf16], "nf4": [ds_nf4]})
+    nf4_row = next(r for r in q_rows if r["precision"] == "nf4")
+    assert nf4_row["matched_m"] == 3
+    assert nf4_row["bf16_full_m"] == 5
+    assert nf4_row["bf16_matched_m_n_combos"] == 10  # C(5, 3) = 10
+
+    # Cross-check against evaluate_repeat_m_ablation at M=3 (exact same C(5, 3) combinatorial average!)
+    rep_rows = evaluate_repeat_m_ablation([ds_bf16], m_grid=(3, 5))
+    m3_ref = next(r for r in rep_rows if r["m_requested"] == 3)["pearson_delta_mean"]
+    m5_ref = next(r for r in rep_rows if r["m_requested"] == 5)["pearson_delta_mean"]
+    assert len(list(itertools.combinations(range(5), 3))) == 10
+    assert nf4_row["bf16_matched_m_pearson"] == pytest.approx(m3_ref, abs=1e-7)
+    assert nf4_row["bf16_full_m_pearson"] == pytest.approx(m5_ref, abs=1e-7)
+    assert nf4_row["delta_vs_bf16_matched_m"] == pytest.approx(nf4_row["pearson_delta_mean"] - m3_ref, abs=1e-7)
+    assert nf4_row["delta_vs_bf16_full_m"] == pytest.approx(nf4_row["pearson_delta_mean"] - m5_ref, abs=1e-7)
+    assert nf4_row["delta_pearson_vs_bf16"] == pytest.approx(nf4_row["delta_vs_bf16_matched_m"], abs=1e-9)
 
 
 def _build_synthetic_tiers(tmp_path: Path):
@@ -661,8 +801,23 @@ def test_run_tier4_ablations_cli_zero_leakage_tier2_t4_oom_and_l4_fallback(
     assert probe_res["precisions"]["int8"]["oom_on_gpu"] is True
     assert (drive / "results" / "tier4_ablations" / "tier4_t4_hardware_probe.json").is_file()
 
-    # L4 combined phase (quant_l4 + sensitivity_l4) completes nf4 & int8 accuracy while preserving T4 probe stats
+    # L4 combined phase (l4_all) MUST run sensitivity_l4 BEFORE quant_l4 while preserving T4 probe stats
+    call_order: list[str] = []
+    orig_sens = mod.run_phase_sensitivity_l4
+    orig_quant = mod.run_phase_quant_l4
+
+    def _track_sens(a):
+        call_order.append("sensitivity_l4")
+        return orig_sens(a)
+
+    def _track_quant(a):
+        call_order.append("quant_l4")
+        return orig_quant(a)
+
+    monkeypatch.setattr(mod, "run_phase_sensitivity_l4", _track_sens)
+    monkeypatch.setattr(mod, "run_phase_quant_l4", _track_quant)
     mod.main(["--phase", "l4_all", *base_cli])
+    assert call_order == ["sensitivity_l4", "quant_l4"]
     final_sum = mod.run_phase_eval_cpu(mod.build_arg_parser().parse_args(["--phase", "eval_cpu", *base_cli]))
 
     assert final_sum["gate6_summary"]["passed"] is True

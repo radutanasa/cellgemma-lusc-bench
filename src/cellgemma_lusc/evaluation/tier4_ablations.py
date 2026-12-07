@@ -792,6 +792,70 @@ def _summarize_telemetry(telemetry_by_id: Mapping[str, Mapping[str, Any]], item_
     }
 
 
+def _compute_exact_matched_m_reference(
+    ref_ds: TierEvalDataset,
+    ref_reps_by_id: Mapping[str, np.ndarray],
+    target_item_ids: Sequence[str],
+    m_target: int,
+) -> dict[str, Any]:
+    """Compute exact combinatorial mean over all C(M_bf16, m_target) subsets on the exact same prompts."""
+    id_to_idx = {iid: i for i, iid in enumerate(ref_ds.item_ids)}
+    aligned_idxs = [id_to_idx[iid] for iid in target_item_ids if iid in id_to_idx and iid in ref_reps_by_id]
+    if not aligned_idxs:
+        return {
+            "matched_m": int(m_target),
+            "bf16_full_m": 0,
+            "bf16_matched_m_n_combos": 0,
+            "bf16_matched_m_pearson": float("nan"),
+            "bf16_matched_m_dir50": float("nan"),
+            "bf16_matched_m_mse": float("nan"),
+            "bf16_full_m_pearson": float("nan"),
+            "bf16_full_m_dir50": float("nan"),
+            "bf16_full_m_mse": float("nan"),
+        }
+
+    aligned_reps = [ref_reps_by_id[ref_ds.item_ids[i]] for i in aligned_idxs]
+    aligned_true = ref_ds.true_deltas[aligned_idxs]
+    aligned_comps = [ref_ds.compartments[i] for i in aligned_idxs] if ref_ds.compartments else None
+    aligned_leaks = [ref_ds.is_leakage_control[i] for i in aligned_idxs] if ref_ds.is_leakage_control else None
+
+    m_full = min(int(r.shape[0]) for r in aligned_reps)
+    m_eff = min(max(1, int(m_target)), m_full)
+
+    # Full-M reference on exact same item subset
+    full_pred = np.stack([np.mean(r[:m_full], axis=0) for r in aligned_reps], axis=0).astype(np.float32)
+    full_sc = _score_delta_matrix(
+        full_pred, aligned_true, compartments=aligned_comps, is_leakage_control=aligned_leaks
+    )
+
+    # Exact combinatorial average over all C(m_full, m_eff) subsets
+    combos = list(itertools.combinations(range(m_full), m_eff))
+    c_pearsons: list[float] = []
+    c_dir50s: list[float] = []
+    c_mses: list[float] = []
+    for combo in combos:
+        c_idx = list(combo)
+        pred_c = np.stack([np.mean(r[c_idx], axis=0) for r in aligned_reps], axis=0).astype(np.float32)
+        sc_c = _score_delta_matrix(
+            pred_c, aligned_true, compartments=aligned_comps, is_leakage_control=aligned_leaks
+        )
+        c_pearsons.append(sc_c["pearson_delta_mean"])
+        c_dir50s.append(sc_c["top50_dir_match_mean"])
+        c_mses.append(sc_c["mse_delta_mean"])
+
+    return {
+        "matched_m": int(m_eff),
+        "bf16_full_m": int(m_full),
+        "bf16_matched_m_n_combos": len(combos),
+        "bf16_matched_m_pearson": _finite_mean(c_pearsons),
+        "bf16_matched_m_dir50": _finite_mean(c_dir50s),
+        "bf16_matched_m_mse": _finite_mean(c_mses),
+        "bf16_full_m_pearson": full_sc["pearson_delta_mean"],
+        "bf16_full_m_dir50": full_sc["top50_dir_match_mean"],
+        "bf16_full_m_mse": full_sc["mse_delta_mean"],
+    }
+
+
 def evaluate_quantization_ablation(
     datasets_by_precision: Mapping[str, Sequence[TierEvalDataset]],
     *,
@@ -800,9 +864,11 @@ def evaluate_quantization_ablation(
     t4_probe_reports: Mapping[str, Mapping[str, Any]] | None = None,
     device: str = "cpu",
 ) -> list[dict[str, Any]]:
-    """Evaluate `bf16` reference vs `int8` and `nf4` quantization accuracy, VRAM, and T4 hardware probe."""
+    """Evaluate `bf16` reference vs `int8`/`nf4` using exact matched-M combinatorial `bf16` subsampling."""
     raw_rows: list[dict[str, Any]] = []
-    ref_by_tier: dict[str, dict[str, Any]] = {}
+    ref_ds_by_tier: dict[str, TierEvalDataset] = {}
+    ref_reps_by_tier: dict[str, dict[str, np.ndarray]] = {}
+    row_meta_for_match: list[tuple[dict[str, Any], list[str], int]] = []
     oom_map = {str(k): dict(v) for k, v in (oom_reports or {}).items()}
     probe_map = {str(k): dict(v) for k, v in (t4_probe_reports or {}).items()}
 
@@ -813,7 +879,14 @@ def evaluate_quantization_ablation(
         for ds in ds_list:
             if not ds.item_ids:
                 continue
-            _, pred_mat, mean_genes, trunc_rate = _decode_dataset_repeats(ds, device=device)
+            per_item_reps, pred_mat, mean_genes, trunc_rate = _decode_dataset_repeats(ds, device=device)
+            m_eff_ds = min(int(r.shape[0]) for r in per_item_reps)
+            if prec_key == reference_precision:
+                ref_ds_by_tier[ds.tier_name] = ds
+                ref_reps_by_tier[ds.tier_name] = {
+                    iid: reps for iid, reps in zip(ds.item_ids, per_item_reps)
+                }
+
             sc = _score_delta_matrix(
                 pred_mat,
                 ds.true_deltas,
@@ -835,7 +908,6 @@ def evaluate_quantization_ablation(
                 if probe_info.get("fits_in_16gb_t4") is not None:
                     tele["fits_in_16gb_t4"] = bool(probe_info["fits_in_16gb_t4"])
             else:
-                # Extract T4 telemetry directly from T4-tagged (or float32-compute) JSONL rows if present
                 t4_vrams: list[float] = []
                 t4_speeds: list[float] = []
                 for iid in ds.item_ids:
@@ -862,6 +934,7 @@ def evaluate_quantization_ablation(
                 "precision": prec_key,
                 "decoder_name": ds.decoder_name or ds.prior_mode,
                 "n_items": len(ds.item_ids),
+                "matched_m": int(m_eff_ds),
                 "pearson_delta_mean": sc["pearson_delta_mean"],
                 "top50_dir_match_mean": sc["top50_dir_match_mean"],
                 "mse_delta_mean": sc["mse_delta_mean"],
@@ -875,11 +948,64 @@ def evaluate_quantization_ablation(
                 "t4_tokens_per_sec": t4_tps,
                 **tele,
             }
-            if prec_key == reference_precision:
-                ref_by_tier[ds.tier_name] = row
             raw_rows.append(row)
+            row_meta_for_match.append((row, list(ds.item_ids), m_eff_ds))
 
-    # Also emit explicit rows for precisions that only have a T4 OOM/probe failure without full L4 accuracy yet
+    # Populate exact matched-M bf16 reference & full-M transparency columns
+    match_cache: dict[tuple[str, tuple[str, ...], int], dict[str, Any]] = {}
+    for row, item_ids_row, m_eff_row in row_meta_for_match:
+        tier_k = str(row["tier"])
+        ref_ds = ref_ds_by_tier.get(tier_k)
+        ref_reps = ref_reps_by_tier.get(tier_k)
+        if ref_ds is not None and ref_reps is not None:
+            cache_key = (tier_k, tuple(item_ids_row), int(m_eff_row))
+            if cache_key not in match_cache:
+                match_cache[cache_key] = _compute_exact_matched_m_reference(
+                    ref_ds, ref_reps, item_ids_row, m_eff_row
+                )
+            ref_info = match_cache[cache_key]
+            row["matched_m"] = ref_info["matched_m"]
+            row["bf16_full_m"] = ref_info["bf16_full_m"]
+            row["bf16_matched_m_n_combos"] = ref_info["bf16_matched_m_n_combos"]
+            row["bf16_matched_m_pearson"] = ref_info["bf16_matched_m_pearson"]
+            row["bf16_matched_m_dir50"] = ref_info["bf16_matched_m_dir50"]
+            row["bf16_matched_m_mse"] = ref_info["bf16_matched_m_mse"]
+            row["bf16_full_m_pearson"] = ref_info["bf16_full_m_pearson"]
+
+            d_match_r = float(row["pearson_delta_mean"] - ref_info["bf16_matched_m_pearson"])
+            d_match_dir = float(row["top50_dir_match_mean"] - ref_info["bf16_matched_m_dir50"])
+            d_match_mse = float(row["mse_delta_mean"] - ref_info["bf16_matched_m_mse"])
+            row["delta_vs_bf16_matched_m"] = d_match_r
+            row["delta_dir50_vs_bf16_matched_m"] = d_match_dir
+            row["delta_mse_vs_bf16_matched_m"] = d_match_mse
+            row["delta_vs_bf16_full_m"] = float(row["pearson_delta_mean"] - ref_info["bf16_full_m_pearson"])
+            row["delta_dir50_vs_bf16_full_m"] = float(row["top50_dir_match_mean"] - ref_info["bf16_full_m_dir50"])
+            row["delta_mse_vs_bf16_full_m"] = float(row["mse_delta_mean"] - ref_info["bf16_full_m_mse"])
+            # Primary Gate 6 deltas use strictly matched-M bf16 (zero repeat-count confound)
+            row["delta_pearson_vs_bf16"] = d_match_r
+            row["delta_dir50_vs_bf16"] = d_match_dir
+            row["delta_mse_vs_bf16"] = d_match_mse
+        else:
+            for k in (
+                "bf16_full_m",
+                "bf16_matched_m_n_combos",
+                "bf16_matched_m_pearson",
+                "bf16_matched_m_dir50",
+                "bf16_matched_m_mse",
+                "bf16_full_m_pearson",
+                "delta_vs_bf16_matched_m",
+                "delta_dir50_vs_bf16_matched_m",
+                "delta_mse_vs_bf16_matched_m",
+                "delta_vs_bf16_full_m",
+                "delta_dir50_vs_bf16_full_m",
+                "delta_mse_vs_bf16_full_m",
+                "delta_pearson_vs_bf16",
+                "delta_dir50_vs_bf16",
+                "delta_mse_vs_bf16",
+            ):
+                row[k] = float("nan")
+
+    # Emit explicit rows for precisions that only have a T4 OOM/probe failure without full L4 accuracy yet
     evaluated_precs = {str(r["precision"]) for r in raw_rows}
     for prec_key in sorted(set(oom_map.keys()) | set(probe_map.keys())):
         if prec_key in evaluated_precs:
@@ -893,6 +1019,9 @@ def evaluate_quantization_ablation(
                 "precision": prec_key,
                 "decoder_name": "",
                 "n_items": 0,
+                "matched_m": 0,
+                "bf16_full_m": 0,
+                "bf16_matched_m_n_combos": 0,
                 "pearson_delta_mean": float("nan"),
                 "top50_dir_match_mean": float("nan"),
                 "mse_delta_mean": float("nan"),
@@ -909,19 +1038,21 @@ def evaluate_quantization_ablation(
                 "fits_in_16gb_t4": False,
                 "mean_latency_s_per_prompt": float("nan"),
                 "tokens_per_second": float("nan"),
+                "bf16_matched_m_pearson": float("nan"),
+                "bf16_matched_m_dir50": float("nan"),
+                "bf16_matched_m_mse": float("nan"),
+                "bf16_full_m_pearson": float("nan"),
+                "delta_vs_bf16_matched_m": float("nan"),
+                "delta_dir50_vs_bf16_matched_m": float("nan"),
+                "delta_mse_vs_bf16_matched_m": float("nan"),
+                "delta_vs_bf16_full_m": float("nan"),
+                "delta_dir50_vs_bf16_full_m": float("nan"),
+                "delta_mse_vs_bf16_full_m": float("nan"),
+                "delta_pearson_vs_bf16": float("nan"),
+                "delta_dir50_vs_bf16": float("nan"),
+                "delta_mse_vs_bf16": float("nan"),
             }
         )
-
-    for row in raw_rows:
-        ref = ref_by_tier.get(str(row["tier"]))
-        if ref is not None and np.isfinite(float(row["pearson_delta_mean"])):
-            row["delta_pearson_vs_bf16"] = float(row["pearson_delta_mean"] - ref["pearson_delta_mean"])
-            row["delta_dir50_vs_bf16"] = float(row["top50_dir_match_mean"] - ref["top50_dir_match_mean"])
-            row["delta_mse_vs_bf16"] = float(row["mse_delta_mean"] - ref["mse_delta_mean"])
-        else:
-            row["delta_pearson_vs_bf16"] = float("nan")
-            row["delta_dir50_vs_bf16"] = float("nan")
-            row["delta_mse_vs_bf16"] = float("nan")
     return raw_rows
 
 
@@ -1117,8 +1248,12 @@ def evaluate_gate6_summary(
             "t4_oom": any_t4_oom,
             "fits_in_16gb_t4": fits_val,
             "mean_delta_pearson_vs_bf16": _finite_mean(
-                [float(r.get("delta_pearson_vs_bf16", float("nan"))) for r in sub]
+                [float(r.get("delta_vs_bf16_matched_m", r.get("delta_pearson_vs_bf16", float("nan")))) for r in sub]
             ),
+            "mean_delta_pearson_vs_bf16_full_m": _finite_mean(
+                [float(r.get("delta_vs_bf16_full_m", float("nan"))) for r in sub]
+            ),
+            "bf16_reference_mode": "exact_matched_m_combinatorial",
         }
 
     return {

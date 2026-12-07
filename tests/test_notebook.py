@@ -621,6 +621,9 @@ def test_tier4_notebook_valid_nbformat_quad_phase_guardrails_and_cli_parity():
         "ensure_drive_mounted",
         "should_auto_unassign",
         "unassign_colab_runtime",
+        "TIER4_QUANT_PROMPT_BATCH_SIZE",
+        "--quant-prompt-batch-size",
+        "matched-",
     ):
         assert token in full_source
 
@@ -630,15 +633,21 @@ def test_tier4_notebook_valid_nbformat_quad_phase_guardrails_and_cli_parity():
     for c_idx in (4, 6, 8, 10):
         flags = _extract_cli_flags_from_code(code_cells[c_idx])
         assert flags and flags.issubset(t4_opts), f"Unexpected flags in Cell {c_idx}: {flags - t4_opts}"
+    assert "--quant-prompt-batch-size" in _extract_cli_flags_from_code(code_cells[8])
 
     cell0_cmds = re.findall(r'colab exec[^\n]*-c "([^"]+)"', cell_sources[0])
     assert len(cell0_cmds) == 4
+    l4_all_checked = False
     for cmd_str in cell0_cmds:
         tokens = shlex.split(cmd_str)
         script_idx = next(i for i, t in enumerate(tokens) if t.endswith(".py"))
         assert Path(tokens[script_idx]).name == "run_tier4_ablations.py"
         parsed = t4_parser.parse_args(tokens[script_idx + 1 :])
         assert parsed.phase in ("posthoc_cpu", "t4_probe", "l4_all", "quant_l4", "sensitivity_l4", "eval_cpu")
+        if parsed.phase == "l4_all":
+            assert parsed.quant_prompt_batch_size == 4
+            l4_all_checked = True
+    assert l4_all_checked
 
 
 def test_tier4_notebook_split_phase_execution_has_no_undefined_names():

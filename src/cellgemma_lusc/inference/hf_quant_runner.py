@@ -6,7 +6,7 @@ import gc
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from cellgemma_lusc.checkpoint import JsonlCheckpointStore
 from cellgemma_lusc.inference.parser import detect_truncation
@@ -28,6 +28,7 @@ class HFQuantConfig:
     max_new_tokens: int = 8192
     num_repeats: int = 3
     batch_size: int = 3
+    prompt_batch_size: int = 0  # 0 = auto (4 on >=20 GiB SM>=8.0 GPU like L4, 1 on T4/CPU)
     cache_dir: str | None = "/content/hf_cache"
     seed: int = 42
     bnb_4bit_compute_dtype: str = "auto"  # "auto" | "float32" | "bfloat16" | "float16"
@@ -49,6 +50,25 @@ class HFQuantConfig:
             raise ValueError(f"num_repeats must be >= 1, got {self.num_repeats}.")
         if int(self.batch_size) < 1:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}.")
+        if int(self.prompt_batch_size) < 0:
+            raise ValueError(f"prompt_batch_size must be >= 0, got {self.prompt_batch_size}.")
+
+
+def resolve_prompt_batch_size(
+    requested: int = 0,
+    *,
+    hw_info: Mapping[str, Any] | None = None,
+) -> int:
+    """Resolve cross-prompt batch size (`4` on >= 20 GiB SM >= 8.0 GPUs like L4, `1` on T4/CPU)."""
+    req = int(requested)
+    if req >= 1:
+        return req
+    info = dict(hw_info) if hw_info is not None else get_gpu_hardware_info()
+    cap = info.get("compute_capability")
+    total_gb = float(info.get("total_vram_gb") or 0.0)
+    if bool(info.get("cuda_available")) and total_gb >= 20.0 and cap and int(cap[0]) >= 8:
+        return 4
+    return 1
 
 
 def resolve_nf4_compute_dtype(
@@ -430,11 +450,13 @@ class HFQuantCellGemmaRunner:
         items: Sequence[dict[str, Any]],
         checkpoint_path: str | Path,
     ) -> dict[str, dict[str, Any]]:
-        """Run resumable generation across `items`, persisting per-prompt JSONL telemetry.
+        """Run resumable cross-prompt batched generation across `items` with JSONL telemetry.
 
-        Uses `num_return_sequences=cur_bs` on a single prompt prefill for batched multi-repeat speed;
-        if batched generation hits CUDA OOM, automatically clears cache and retries sequentially at
-        `cur_bs=1`. If even `cur_bs=1` hits CUDA OOM, records `self.oom_report` cleanly without crashing.
+        Uses left-padded multi-prompt batching (`prompt_batch_size` prompts x `num_return_sequences=M`
+        repeats = `B * M` concurrent sequences) to saturate L4 memory bandwidth while preserving
+        natural prompt order and exact per-prompt JSONL schema. On CUDA OOM or batched errors,
+        automatically halves `prompt_batch_size` (`4 -> 2 -> 1`, persisting for remaining batches),
+        then falls back to sequential `num_return_sequences = 1` at `prompt_batch_size = 1`.
         """
         import torch
 
@@ -451,12 +473,22 @@ class HFQuantCellGemmaRunner:
 
         hw_info = get_gpu_hardware_info()
         bos_id = getattr(self.tokenizer, "bos_token_id", None)
+        if getattr(self.tokenizer, "pad_token_id", None) is None and getattr(self.tokenizer, "eos_token_id", None) is not None:
+            self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
         pad_id = int(
             self.tokenizer.pad_token_id
-            if self.tokenizer.pad_token_id is not None
-            else (self.tokenizer.eos_token_id or 0)
+            if getattr(self.tokenizer, "pad_token_id", None) is not None
+            else (getattr(self.tokenizer, "eos_token_id", None) or 0)
         )
+        stop_ids: set[int] = {pad_id}
+        if getattr(self.tokenizer, "eos_token_id", None) is not None:
+            stop_ids.add(int(self.tokenizer.eos_token_id))
+        eot_id = self.tokenizer.convert_tokens_to_ids("<turn|>")
+        if eot_id is not None and int(eot_id) >= 0:
+            stop_ids.add(int(eot_id))
+
         device = self._infer_device()
+        active_pbs = resolve_prompt_batch_size(self.cfg.prompt_batch_size, hw_info=hw_info)
         active_bs = max(1, int(self.cfg.batch_size))
         n_already_done = total_items - len(pending)
         session_wall_s = 0.0
@@ -465,182 +497,234 @@ class HFQuantCellGemmaRunner:
         if torch.cuda.is_available() and self._vram_probe is default_cuda_vram_probe:
             torch.cuda.reset_peak_memory_stats(0)
 
-        # Fast 1-step preflight check: verify finite logits & log exact GPU/dtype/VRAM before generate()
+        has_padding_side = hasattr(self.tokenizer, "padding_side")
+        orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
         try:
-            self.run_preflight_check(str(pending[0]["prompt"]))
-        except Exception as exc:
-            if not _is_recoverable_t4_hardware_error(exc):
-                raise
-            _clear_cuda_cache()
-            vram_err = dict(self._vram_probe())
-            is_oom = _is_cuda_oom_error(exc)
-            self.oom_report = {
-                "precision": self.cfg.precision,
-                "stage": "preflight",
-                "prompt_id": str(pending[0]["prompt_id"]),
-                "oom_on_gpu": is_oom,
-                "t4_incompatible": not is_oom,
-                "failure_reason": "cuda_oom" if is_oom else "hardware_or_numerical_incompatibility",
-                "fits_in_16gb_t4": False,
-                "peak_vram_allocated_gb": float(vram_err.get("peak_vram_allocated_gb", 0.0)),
-                "peak_vram_reserved_gb": float(vram_err.get("peak_vram_reserved_gb", 0.0)),
-                "gpu_info": get_gpu_hardware_info(),
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-            return store.load_by_prompt_id()
+            if has_padding_side:
+                self.tokenizer.padding_side = "left"
 
-        for item in pending:
-            prompt_id = str(item["prompt_id"])
-            wrapped = _wrap_prompt_no_double_bos(str(item["prompt"]))
-            metadata = {k: v for k, v in item.items() if k not in ("prompt_id", "prompt")}
+            # Fast 1-step preflight check: verify finite logits & log exact GPU/dtype/VRAM before generate()
+            try:
+                self.run_preflight_check(str(pending[0]["prompt"]))
+            except Exception as exc:
+                if not _is_recoverable_t4_hardware_error(exc):
+                    raise
+                _clear_cuda_cache()
+                vram_err = dict(self._vram_probe())
+                is_oom = _is_cuda_oom_error(exc)
+                self.oom_report = {
+                    "precision": self.cfg.precision,
+                    "stage": "preflight",
+                    "prompt_id": str(pending[0]["prompt_id"]),
+                    "oom_on_gpu": is_oom,
+                    "t4_incompatible": not is_oom,
+                    "failure_reason": "cuda_oom" if is_oom else "hardware_or_numerical_incompatibility",
+                    "fits_in_16gb_t4": False,
+                    "peak_vram_allocated_gb": float(vram_err.get("peak_vram_allocated_gb", 0.0)),
+                    "peak_vram_reserved_gb": float(vram_err.get("peak_vram_reserved_gb", 0.0)),
+                    "gpu_info": hw_info,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                return store.load_by_prompt_id()
 
-            encoded_single = self.tokenizer(
-                [wrapped],
-                return_tensors="pt",
-                padding=True,
-                add_special_tokens=False,
-            )
-            input_ids = encoded_single["input_ids"]
-            if bos_id is not None and input_ids.shape[1] >= 2:
-                row0 = input_ids[0]
-                if int(row0[0]) == int(bos_id) and int(row0[1]) == int(bos_id):
-                    raise AssertionError(
-                        "Detected double <bos> token in HF quantized CellGemma batch."
-                    )
-            encoded_dev = {
-                k: (v.to(device) if hasattr(v, "to") else v) for k, v in encoded_single.items()
-            }
-            prompt_len = int(encoded_dev["input_ids"].shape[1])
+            idx = 0
+            while idx < len(pending):
+                batch_items = pending[idx : idx + active_pbs]
+                b_size = len(batch_items)
+                wrapped_batch = [_wrap_prompt_no_double_bos(str(it["prompt"])) for it in batch_items]
 
-            generations: list[str] = []
-            gen_token_counts: list[int] = []
-            truncated_flags: list[bool] = []
-            latencies_s: list[float] = []
-
-            prompt_t0 = time.perf_counter()
-            remaining = int(self.cfg.num_repeats)
-            rep_offset = 0
-            hit_fatal_oom = False
-
-            while remaining > 0:
-                cur_bs = min(remaining, active_bs)
-                gen_kwargs = build_hf_quant_generate_kwargs(
-                    self.tokenizer, self.cfg, num_return_sequences=cur_bs
+                encoded_batch = self.tokenizer(
+                    wrapped_batch,
+                    return_tensors="pt",
+                    padding=True,
+                    add_special_tokens=False,
                 )
-                torch.manual_seed(int(self.cfg.seed) + rep_offset)
-                t0 = time.perf_counter()
-                try:
-                    with torch.no_grad():
-                        outputs = self.model.generate(**encoded_dev, **gen_kwargs)
-                    if torch.cuda.is_available():
-                        torch.cuda.synchronize()
-                except Exception as exc:
-                    if cur_bs > 1 and (
-                        _is_cuda_oom_error(exc) or isinstance(exc, (ValueError, RuntimeError))
-                    ):
+                input_ids = encoded_batch["input_ids"]
+                if bos_id is not None and input_ids.shape[1] >= 2:
+                    for row_i in range(int(input_ids.shape[0])):
+                        row_vals = input_ids[row_i].tolist()
+                        non_pad_pos = next((pos for pos, tid in enumerate(row_vals) if int(tid) != pad_id), 0)
+                        if non_pad_pos + 1 < len(row_vals):
+                            if int(row_vals[non_pad_pos]) == int(bos_id) and int(row_vals[non_pad_pos + 1]) == int(bos_id):
+                                raise AssertionError(
+                                    "Detected double <bos> token in HF quantized CellGemma batch."
+                                )
+
+                encoded_dev = {
+                    k: (v.to(device) if hasattr(v, "to") else v) for k, v in encoded_batch.items()
+                }
+                padded_input_len = int(encoded_dev["input_ids"].shape[1])
+
+                per_prompt_gens: list[list[str]] = [[] for _ in range(b_size)]
+                per_prompt_toks: list[list[int]] = [[] for _ in range(b_size)]
+                per_prompt_truncs: list[list[bool]] = [[] for _ in range(b_size)]
+                per_prompt_lats: list[list[float]] = [[] for _ in range(b_size)]
+
+                batch_t0 = time.perf_counter()
+                remaining = int(self.cfg.num_repeats)
+                rep_offset = 0
+                hit_fatal_oom = False
+                retry_with_smaller_pbs = False
+
+                while remaining > 0:
+                    cur_bs = min(remaining, active_bs)
+                    gen_kwargs = build_hf_quant_generate_kwargs(
+                        self.tokenizer, self.cfg, num_return_sequences=cur_bs
+                    )
+                    torch.manual_seed(int(self.cfg.seed) + rep_offset)
+                    t0 = time.perf_counter()
+                    try:
+                        with torch.no_grad():
+                            outputs = self.model.generate(**encoded_dev, **gen_kwargs)
+                        if torch.cuda.is_available():
+                            torch.cuda.synchronize()
+                    except Exception as exc:
+                        if active_pbs > 1 and (
+                            _is_cuda_oom_error(exc) or isinstance(exc, (ValueError, RuntimeError))
+                        ):
+                            _clear_cuda_cache()
+                            next_pbs = max(1, active_pbs // 2)
+                            print(
+                                f"[hf-quant] Batched generate() failed at prompt_batch_size={active_pbs} "
+                                f"(num_return_sequences={cur_bs}, {type(exc).__name__}: {exc}); "
+                                f"halving prompt_batch_size -> {next_pbs}.",
+                                flush=True,
+                            )
+                            active_pbs = next_pbs
+                            retry_with_smaller_pbs = True
+                            break
+                        if cur_bs > 1 and (
+                            _is_cuda_oom_error(exc) or isinstance(exc, (ValueError, RuntimeError))
+                        ):
+                            _clear_cuda_cache()
+                            print(
+                                f"[hf-quant] Batched generate() failed at num_return_sequences={cur_bs} "
+                                f"for {batch_items[0]['prompt_id']} ({type(exc).__name__}: {exc}); "
+                                "falling back to sequential batch_size=1.",
+                                flush=True,
+                            )
+                            active_bs = 1
+                            continue
+                        if not _is_recoverable_t4_hardware_error(exc):
+                            raise
                         _clear_cuda_cache()
-                        print(
-                            f"[hf-quant] Batched generate() failed at num_return_sequences={cur_bs} "
-                            f"for {prompt_id} ({type(exc).__name__}: {exc}); falling back to sequential batch_size=1.",
-                            flush=True,
-                        )
-                        active_bs = 1
-                        continue
-                    if not _is_recoverable_t4_hardware_error(exc):
-                        raise
-                    _clear_cuda_cache()
-                    vram_oom = dict(self._vram_probe())
-                    is_oom = _is_cuda_oom_error(exc)
-                    self.oom_report = {
-                        "precision": self.cfg.precision,
-                        "stage": "generate",
-                        "prompt_id": prompt_id,
-                        "oom_on_gpu": is_oom,
-                        "t4_incompatible": not is_oom,
-                        "failure_reason": "cuda_oom" if is_oom else "hardware_or_numerical_incompatibility",
-                        "fits_in_16gb_t4": False,
-                        "peak_vram_allocated_gb": float(vram_oom.get("peak_vram_allocated_gb", 0.0)),
-                        "peak_vram_reserved_gb": float(vram_oom.get("peak_vram_reserved_gb", 0.0)),
-                        "gpu_info": get_gpu_hardware_info(),
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-                    hit_fatal_oom = True
+                        vram_oom = dict(self._vram_probe())
+                        is_oom = _is_cuda_oom_error(exc)
+                        self.oom_report = {
+                            "precision": self.cfg.precision,
+                            "stage": "generate",
+                            "prompt_id": str(batch_items[0]["prompt_id"]),
+                            "oom_on_gpu": is_oom,
+                            "t4_incompatible": not is_oom,
+                            "failure_reason": "cuda_oom" if is_oom else "hardware_or_numerical_incompatibility",
+                            "fits_in_16gb_t4": False,
+                            "peak_vram_allocated_gb": float(vram_oom.get("peak_vram_allocated_gb", 0.0)),
+                            "peak_vram_reserved_gb": float(vram_oom.get("peak_vram_reserved_gb", 0.0)),
+                            "gpu_info": hw_info,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                        hit_fatal_oom = True
+                        break
+
+                    elapsed = time.perf_counter() - t0
+                    total_rows = int(outputs.shape[0])
+                    n_ret_per_prompt = max(1, total_rows // b_size)
+                    per_gen_elapsed = elapsed / max(1, total_rows)
+                    for p_i in range(b_size):
+                        for rep_j in range(n_ret_per_prompt):
+                            row_idx = p_i * n_ret_per_prompt + rep_j
+                            gen_ids = outputs[row_idx, padded_input_len:]
+                            # Trim at first pad/EOS/<turn|> token so left/right batch padding never inflates tok/s
+                            tok_list = gen_ids.detach().cpu().tolist()
+                            first_stop = next(
+                                (pos for pos, tid in enumerate(tok_list) if int(tid) in stop_ids),
+                                len(tok_list),
+                            )
+                            trimmed = gen_ids[:first_stop]
+                            n_toks = int(trimmed.numel())
+                            text = self.tokenizer.decode(trimmed, skip_special_tokens=True).strip()
+                            per_prompt_gens[p_i].append(text)
+                            per_prompt_toks[p_i].append(n_toks)
+                            per_prompt_truncs[p_i].append(detect_truncation(n_toks, self.cfg.max_new_tokens))
+                            per_prompt_lats[p_i].append(round(per_gen_elapsed, 4))
+
+                    remaining -= n_ret_per_prompt
+                    rep_offset += n_ret_per_prompt
+
+                if retry_with_smaller_pbs:
+                    continue
+                if hit_fatal_oom:
                     break
 
-                elapsed = time.perf_counter() - t0
-                n_returned = int(outputs.shape[0])
-                per_gen_elapsed = elapsed / max(1, n_returned)
-                for row_idx in range(n_returned):
-                    gen_ids = outputs[row_idx, prompt_len:]
-                    non_pad = gen_ids[gen_ids != pad_id]
-                    n_toks = int(non_pad.numel())
-                    text = self.tokenizer.decode(non_pad, skip_special_tokens=True).strip()
-                    generations.append(text)
-                    gen_token_counts.append(n_toks)
-                    truncated_flags.append(detect_truncation(n_toks, self.cfg.max_new_tokens))
-                    latencies_s.append(round(per_gen_elapsed, 4))
+                batch_wall_s = max(time.perf_counter() - batch_t0, 1e-6)
+                batch_total_toks = int(sum(sum(t) for t in per_prompt_toks))
+                batch_tok_per_s = round(batch_total_toks / batch_wall_s, 2)
+                vram = dict(self._vram_probe())
+                peak_alloc = float(vram.get("peak_vram_allocated_gb", 0.0))
+                peak_res = float(vram.get("peak_vram_reserved_gb", peak_alloc))
 
-                remaining -= n_returned
-                rep_offset += n_returned
+                prompt_labels: list[str] = []
+                for p_i, item in enumerate(batch_items):
+                    prompt_id = str(item["prompt_id"])
+                    metadata = {k: v for k, v in item.items() if k not in ("prompt_id", "prompt")}
+                    prompt_labels.append(str(metadata.get("item_id") or prompt_id))
+                    p_toks = int(sum(per_prompt_toks[p_i]))
+                    amortized_wall = round(batch_wall_s / b_size, 4)
+                    store.append(
+                        {
+                            "prompt_id": prompt_id,
+                            "engine": "hf_quant",
+                            "precision": self.cfg.precision,
+                            "gpu_name": hw_info["gpu_name"],
+                            "device_sm": hw_info["compute_capability"],
+                            "model_dtype": "bfloat16",
+                            "bnb_4bit_compute_dtype": (
+                                str(resolve_nf4_compute_dtype(self.cfg.bnb_4bit_compute_dtype)).replace("torch.", "")
+                                if self.cfg.precision == "nf4"
+                                else None
+                            ),
+                            "int8_backend": self.cfg.int8_backend if self.cfg.precision == "int8" else None,
+                            "model_id": self.cfg.model_id,
+                            "temperature": self.cfg.temperature,
+                            "top_p": self.cfg.top_p,
+                            "max_new_tokens": self.cfg.max_new_tokens,
+                            "num_repeats": self.cfg.num_repeats,
+                            "batch_size_used": active_bs,
+                            "prompt_batch_size_used": b_size,
+                            "generations": per_prompt_gens[p_i],
+                            "generated_tokens": per_prompt_toks[p_i],
+                            "total_generated_tokens": p_toks,
+                            "is_truncated": per_prompt_truncs[p_i],
+                            "latencies_s": per_prompt_lats[p_i],
+                            "mean_latency_s": round(
+                                sum(per_prompt_lats[p_i]) / max(1, len(per_prompt_lats[p_i])), 4
+                            ),
+                            "wall_time_s": amortized_wall,
+                            "tokens_per_second": batch_tok_per_s,
+                            "peak_vram_allocated_gb": round(peak_alloc, 4),
+                            "peak_vram_reserved_gb": round(peak_res, 4),
+                            "fits_in_16gb_t4": bool(max(peak_alloc, peak_res) <= T4_VRAM_LIMIT_GB),
+                            "oom_on_gpu": False,
+                            "metadata": metadata,
+                        }
+                    )
 
-            if hit_fatal_oom:
-                break
-
-            wall_s = max(time.perf_counter() - prompt_t0, 1e-6)
-            total_toks = int(sum(gen_token_counts))
-            tok_per_s = round(total_toks / wall_s, 2)
-            vram = dict(self._vram_probe())
-            peak_alloc = float(vram.get("peak_vram_allocated_gb", 0.0))
-            peak_res = float(vram.get("peak_vram_reserved_gb", peak_alloc))
-
-            store.append(
-                {
-                    "prompt_id": prompt_id,
-                    "engine": "hf_quant",
-                    "precision": self.cfg.precision,
-                    "gpu_name": hw_info["gpu_name"],
-                    "device_sm": hw_info["compute_capability"],
-                    "model_dtype": "bfloat16",
-                    "bnb_4bit_compute_dtype": (
-                        str(resolve_nf4_compute_dtype(self.cfg.bnb_4bit_compute_dtype)).replace("torch.", "")
-                        if self.cfg.precision == "nf4"
-                        else None
-                    ),
-                    "int8_backend": self.cfg.int8_backend if self.cfg.precision == "int8" else None,
-                    "model_id": self.cfg.model_id,
-                    "temperature": self.cfg.temperature,
-                    "top_p": self.cfg.top_p,
-                    "max_new_tokens": self.cfg.max_new_tokens,
-                    "num_repeats": self.cfg.num_repeats,
-                    "batch_size_used": active_bs,
-                    "generations": generations,
-                    "generated_tokens": gen_token_counts,
-                    "total_generated_tokens": total_toks,
-                    "is_truncated": truncated_flags,
-                    "latencies_s": latencies_s,
-                    "mean_latency_s": round(sum(latencies_s) / max(1, len(latencies_s)), 4),
-                    "wall_time_s": round(wall_s, 4),
-                    "tokens_per_second": tok_per_s,
-                    "peak_vram_allocated_gb": round(peak_alloc, 4),
-                    "peak_vram_reserved_gb": round(peak_res, 4),
-                    "fits_in_16gb_t4": bool(max(peak_alloc, peak_res) <= T4_VRAM_LIMIT_GB),
-                    "oom_on_gpu": False,
-                    "metadata": metadata,
-                }
-            )
-            session_done += 1
-            session_wall_s += wall_s
-            done_total = n_already_done + session_done
-            remaining_items = max(0, total_items - done_total)
-            eta_min = ((session_wall_s / session_done) * remaining_items) / 60.0
-            display_id = str(metadata.get("item_id") or prompt_id)
-            print(
-                f"[hf-quant] [{done_total}/{total_items}] {display_id} | "
-                f"reps={len(generations)} | toks={total_toks} | wall={wall_s:.1f}s | "
-                f"tok/s={tok_per_s:.2f} | vram_peak={max(peak_alloc, peak_res):.2f}GB | "
-                f"eta={eta_min:.1f}m",
-                flush=True,
-            )
+                idx += b_size
+                session_done += b_size
+                session_wall_s += batch_wall_s
+                done_total = n_already_done + session_done
+                remaining_items = max(0, total_items - done_total)
+                eta_min = ((session_wall_s / session_done) * remaining_items) / 60.0
+                print(
+                    f"[hf-quant] [{done_total}/{total_items}] batch={b_size} ({b_size * int(self.cfg.num_repeats)} seqs) | "
+                    f"toks={batch_total_toks} | wall={batch_wall_s:.1f}s | tok/s={batch_tok_per_s:.2f} | "
+                    f"vram_peak={max(peak_alloc, peak_res):.2f}GB | eta={eta_min:.1f}m | "
+                    f"prompts={','.join(prompt_labels)}",
+                    flush=True,
+                )
+        finally:
+            if has_padding_side:
+                self.tokenizer.padding_side = orig_padding_side
 
         return store.load_by_prompt_id()
 
