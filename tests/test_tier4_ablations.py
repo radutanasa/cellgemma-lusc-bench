@@ -184,11 +184,11 @@ def test_hf_quant_load_kwargs_gemma4_overflow_safe_bf16_t4_fp32_and_torchao_int8
 
 
 def test_hf_quant_runner_batched_repeats_resume_and_graceful_oom_handling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     tok = _MockTokenizer()
 
-    # 1. Batched num_return_sequences=3 succeeds in 1 generate() call per prompt + JSONL resume
+    # 1. Batched num_return_sequences=3 succeeds in 1 generate() call per prompt + JSONL resume + live progress log
     model_batched = _MockModel()
     ckpt = tmp_path / "quant_nf4.jsonl"
     cfg = HFQuantConfig(precision="nf4", num_repeats=3, batch_size=3, max_new_tokens=8192, seed=42)
@@ -207,10 +207,13 @@ def test_hf_quant_runner_batched_repeats_resume_and_graceful_oom_handling(
         },
     ]
     res1 = runner.run(items, ckpt)
+    out_logs = capsys.readouterr().out
+    assert "[hf-quant] [1/2]" in out_logs and "[hf-quant] [2/2]" in out_logs and "eta=" in out_logs
     assert set(res1.keys()) == {"p1", "p2"}
     assert model_batched.generate_calls == 2
     assert model_batched.seen_num_return_sequences == [3, 3]
     assert len(res1["p1"]["generations"]) == 3
+    assert "gpu_name" in res1["p1"] and "device_sm" in res1["p1"]
     assert res1["p1"]["fits_in_16gb_t4"] is True and res1["p1"]["oom_on_gpu"] is False
 
     # Resume skips p1 & p2, runs only p3
@@ -649,17 +652,22 @@ def test_run_tier4_ablations_cli_zero_leakage_tier2_t4_oom_and_l4_fallback(
         "--skip-gpu-check",
     ]
     mod.run_phase_posthoc_cpu(mod.build_arg_parser().parse_args(["--phase", "posthoc_cpu", *base_cli]))
-    t4_res = mod.run_phase_quant_t4(mod.build_arg_parser().parse_args(["--phase", "quant_t4", *base_cli]))
-    assert t4_res["precisions"]["nf4"]["fits_in_16gb_t4"] is True
-    assert t4_res["precisions"]["int8"]["oom_on_gpu"] is True
-    assert t4_res["precisions"]["int8"]["fits_in_16gb_t4"] is False
 
-    # Sensitivity on L4 with --run-int8-on-l4 completes int8 while preserving quant_int8_t4_oom.json
-    mod.run_phase_sensitivity_l4(mod.build_arg_parser().parse_args(["--phase", "sensitivity_l4", "--run-int8-on-l4", *base_cli]))
+    # Fast 2-minute T4 hardware probe: nf4 fits T4, int8 OOMs cleanly -> tier4_t4_hardware_probe.json
+    probe_res = mod.run_phase_t4_probe(mod.build_arg_parser().parse_args(["--phase", "t4_probe", *base_cli]))
+    assert probe_res["precisions"]["nf4"]["fits_in_16gb_t4"] is True
+    assert probe_res["precisions"]["nf4"]["t4_tokens_per_sec"] == pytest.approx(30.0)
+    assert probe_res["precisions"]["int8"]["fits_in_16gb_t4"] is False
+    assert probe_res["precisions"]["int8"]["oom_on_gpu"] is True
+    assert (drive / "results" / "tier4_ablations" / "tier4_t4_hardware_probe.json").is_file()
+
+    # L4 combined phase (quant_l4 + sensitivity_l4) completes nf4 & int8 accuracy while preserving T4 probe stats
+    mod.main(["--phase", "l4_all", *base_cli])
     final_sum = mod.run_phase_eval_cpu(mod.build_arg_parser().parse_args(["--phase", "eval_cpu", *base_cli]))
 
     assert final_sum["gate6_summary"]["passed"] is True
     assert final_sum["gate6_summary"]["quantization_vram_summary"]["nf4"]["fits_in_16gb_t4"] is True
+    assert final_sum["gate6_summary"]["quantization_vram_summary"]["nf4"]["t4_tokens_per_sec"] == pytest.approx(30.0)
     assert final_sum["gate6_summary"]["quantization_vram_summary"]["int8"]["fits_in_16gb_t4"] is False
     assert final_sum["gate6_summary"]["quantization_vram_summary"]["int8"]["t4_oom"] is True
 

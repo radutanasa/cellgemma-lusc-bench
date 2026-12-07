@@ -602,7 +602,12 @@ def test_tier4_notebook_valid_nbformat_quad_phase_guardrails_and_cli_parity():
     full_source = "\n".join(cell_sources)
 
     for token in (
-        'VALID_PHASES = ("A_POSTHOC_CPU", "B_QUANT_T4", "C_SENSITIVITY_L4", "D_EVAL_CPU", "ALL")',
+        '"A_POSTHOC_CPU"',
+        '"B_T4_PROBE"',
+        '"C_L4_ALL"',
+        '"C_QUANT_L4"',
+        '"C_SENSITIVITY_L4"',
+        '"D_EVAL_CPU"',
         "TIER4_RUN_PHASE",
         "_phase_enabled",
         "_warn_if_gpu_for_cpu_phase",
@@ -633,7 +638,7 @@ def test_tier4_notebook_valid_nbformat_quad_phase_guardrails_and_cli_parity():
         script_idx = next(i for i, t in enumerate(tokens) if t.endswith(".py"))
         assert Path(tokens[script_idx]).name == "run_tier4_ablations.py"
         parsed = t4_parser.parse_args(tokens[script_idx + 1 :])
-        assert parsed.phase in ("posthoc_cpu", "quant_t4", "sensitivity_l4", "eval_cpu")
+        assert parsed.phase in ("posthoc_cpu", "t4_probe", "l4_all", "quant_l4", "sensitivity_l4", "eval_cpu")
 
 
 def test_tier4_notebook_split_phase_execution_has_no_undefined_names():

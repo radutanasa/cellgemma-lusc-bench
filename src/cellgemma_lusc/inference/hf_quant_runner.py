@@ -440,10 +440,16 @@ class HFQuantCellGemmaRunner:
 
         store = JsonlCheckpointStore(checkpoint_path)
         completed = store.completed_ids()
+        total_items = len(items)
         pending = [item for item in items if str(item["prompt_id"]) not in completed]
         if not pending:
+            print(
+                f"[hf-quant] All {total_items}/{total_items} prompts already completed in {Path(checkpoint_path).name}; skipping.",
+                flush=True,
+            )
             return store.load_by_prompt_id()
 
+        hw_info = get_gpu_hardware_info()
         bos_id = getattr(self.tokenizer, "bos_token_id", None)
         pad_id = int(
             self.tokenizer.pad_token_id
@@ -452,6 +458,9 @@ class HFQuantCellGemmaRunner:
         )
         device = self._infer_device()
         active_bs = max(1, int(self.cfg.batch_size))
+        n_already_done = total_items - len(pending)
+        session_wall_s = 0.0
+        session_done = 0
 
         if torch.cuda.is_available() and self._vram_probe is default_cuda_vram_probe:
             torch.cuda.reset_peak_memory_stats(0)
@@ -579,6 +588,7 @@ class HFQuantCellGemmaRunner:
 
             wall_s = max(time.perf_counter() - prompt_t0, 1e-6)
             total_toks = int(sum(gen_token_counts))
+            tok_per_s = round(total_toks / wall_s, 2)
             vram = dict(self._vram_probe())
             peak_alloc = float(vram.get("peak_vram_allocated_gb", 0.0))
             peak_res = float(vram.get("peak_vram_reserved_gb", peak_alloc))
@@ -588,6 +598,8 @@ class HFQuantCellGemmaRunner:
                     "prompt_id": prompt_id,
                     "engine": "hf_quant",
                     "precision": self.cfg.precision,
+                    "gpu_name": hw_info["gpu_name"],
+                    "device_sm": hw_info["compute_capability"],
                     "model_dtype": "bfloat16",
                     "bnb_4bit_compute_dtype": (
                         str(resolve_nf4_compute_dtype(self.cfg.bnb_4bit_compute_dtype)).replace("torch.", "")
@@ -608,13 +620,26 @@ class HFQuantCellGemmaRunner:
                     "latencies_s": latencies_s,
                     "mean_latency_s": round(sum(latencies_s) / max(1, len(latencies_s)), 4),
                     "wall_time_s": round(wall_s, 4),
-                    "tokens_per_second": round(total_toks / wall_s, 2),
+                    "tokens_per_second": tok_per_s,
                     "peak_vram_allocated_gb": round(peak_alloc, 4),
                     "peak_vram_reserved_gb": round(peak_res, 4),
                     "fits_in_16gb_t4": bool(max(peak_alloc, peak_res) <= T4_VRAM_LIMIT_GB),
                     "oom_on_gpu": False,
                     "metadata": metadata,
                 }
+            )
+            session_done += 1
+            session_wall_s += wall_s
+            done_total = n_already_done + session_done
+            remaining_items = max(0, total_items - done_total)
+            eta_min = ((session_wall_s / session_done) * remaining_items) / 60.0
+            display_id = str(metadata.get("item_id") or prompt_id)
+            print(
+                f"[hf-quant] [{done_total}/{total_items}] {display_id} | "
+                f"reps={len(generations)} | toks={total_toks} | wall={wall_s:.1f}s | "
+                f"tok/s={tok_per_s:.2f} | vram_peak={max(peak_alloc, peak_res):.2f}GB | "
+                f"eta={eta_min:.1f}m",
+                flush=True,
             )
 
         return store.load_by_prompt_id()

@@ -237,6 +237,9 @@ def _load_generations_index(path: Path) -> tuple[dict[str, list[str]], dict[str,
         tele = {
             k: rec.get(k)
             for k in (
+                "gpu_name",
+                "device_sm",
+                "bnb_4bit_compute_dtype",
                 "peak_vram_allocated_gb",
                 "peak_vram_reserved_gb",
                 "wall_time_s",
@@ -693,7 +696,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--phase",
-        choices=("posthoc_cpu", "quant_t4", "quant_l4", "sensitivity_l4", "eval_cpu", "all"),
+        choices=("posthoc_cpu", "t4_probe", "quant_t4", "quant_l4", "sensitivity_l4", "l4_all", "eval_cpu", "all"),
         required=True,
         help="Execution phase.",
     )
@@ -719,6 +722,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--topk-grid", type=int, nargs="+", default=list(DEFAULT_TOPK_GRID))
     parser.add_argument("--quant-num-repeats", type=int, default=3, help="Repeats M per prompt in HF quant phase (default: 3).")
     parser.add_argument("--quant-batch-size", type=int, default=3, help="Batched num_return_sequences in HF quant phase (default: 3, auto OOM fallback to 1).")
+    parser.add_argument("--t4-probe-max-tokens", type=int, default=64, help="Max new tokens for the fast 2-minute T4 hardware fit probe (default: 64).")
     parser.add_argument("--bnb-4bit-compute-dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto", help="NF4 compute dtype (auto: float32 on T4 SM<8.0 to avoid Gemma 4 fp16 overflow, bfloat16 on L4+).")
     parser.add_argument("--int8-backend", choices=("auto", "torchao", "bnb"), default="auto", help="8-bit backend (auto: prefers torchao Int8WeightOnlyConfig in bfloat16 to avoid LLM.int8 fp16 overflow).")
     parser.add_argument("--attn-implementation", choices=("sdpa", "eager"), default="sdpa", help="HF attention backend (default: sdpa; use eager if SM 7.5 SDPA fallback needs override).")
@@ -987,6 +991,115 @@ def _run_quant_precisions(
                 "fits_in_16gb_t4": False if t4_oom_exists else bool(max(vram_alloc, vram_res) <= 16.0),
             }
     return per_prec_summary
+
+
+def run_phase_t4_probe(args: argparse.Namespace) -> dict[str, Any]:
+    """Fast ~2-minute T4 (16 GB) hardware fit & tok/s probe (1 prompt x M=1 x 64 tokens per precision)."""
+    _, out_dir, artifacts, hf_token = _init_runtime(args)
+    if not args.skip_gpu_check:
+        _require_gpu(min_vram_gb=14.0, require_bf16=False)
+
+    t1_b, t2_b, t3_bs = _load_all_bundles(artifacts)
+    _, tahoe_md = _load_pretrained_cpu("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    _, tisch_md = _load_pretrained_cpu("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
+    _, _, quant_prompts = _ensure_probe_manifest_and_prompts(
+        args, out_dir, t1_b, t2_b, t3_bs, tahoe_md, tisch_md, hf_token
+    )
+    if not quant_prompts:
+        raise ValueError("No Tier 4 quant_subset prompts available for T4 hardware probe.")
+
+    probe_item = {
+        **quant_prompts[0],
+        "prompt_id": f"t4_probe_{quant_prompts[0]['prompt_id']}",
+    }
+    max_toks = max(16, int(getattr(args, "t4_probe_max_tokens", 64)))
+    results: dict[str, Any] = {}
+
+    with tempfile.TemporaryDirectory(prefix="tier4_t4_probe_") as tmp_dir:
+        for prec in args.precisions:
+            prec_str = str(prec)
+            print(
+                f"[tier4-t4-probe] Probing precision={prec_str} on 1 prompt (M=1, max_new_tokens={max_toks}, bs=1)...",
+                flush=True,
+            )
+            q_cfg = HFQuantConfig(
+                model_id=args.model_id,
+                precision=prec_str,
+                temperature=float(args.temperature),
+                top_p=float(args.top_p),
+                max_new_tokens=max_toks,
+                num_repeats=1,
+                batch_size=1,
+                cache_dir=str(args.hf_cache_dir),
+                seed=int(args.seed),
+                bnb_4bit_compute_dtype=str(getattr(args, "bnb_4bit_compute_dtype", "auto")),
+                int8_backend=str(getattr(args, "int8_backend", "auto")),
+                attn_implementation=str(getattr(args, "attn_implementation", "sdpa")),
+            )
+            probe_ckpt = Path(tmp_dir) / f"probe_{prec_str}.jsonl"
+            completed, oom_report = run_hf_quant_inference(
+                [probe_item], probe_ckpt, q_cfg, hf_token=hf_token
+            )
+            if oom_report is not None and (oom_report.get("oom_on_gpu") or oom_report.get("t4_incompatible")):
+                atomic_write_json(out_dir / f"quant_{prec_str}_t4_oom.json", oom_report)
+                peak_gb = max(
+                    float(oom_report.get("peak_vram_allocated_gb", 0.0)),
+                    float(oom_report.get("peak_vram_reserved_gb", 0.0)),
+                )
+                results[prec_str] = {
+                    "precision": prec_str,
+                    "fits_in_16gb_t4": False,
+                    "peak_vram_allocated_gb": float(oom_report.get("peak_vram_allocated_gb", 0.0)),
+                    "peak_vram_reserved_gb": float(oom_report.get("peak_vram_reserved_gb", 0.0)),
+                    "peak_vram_gb": round(peak_gb, 4),
+                    "t4_tokens_per_sec": None,
+                    "wall_time_s": None,
+                    "generated_tokens": 0,
+                    "oom_on_gpu": bool(oom_report.get("oom_on_gpu", False)),
+                    "t4_incompatible": bool(oom_report.get("t4_incompatible", False)),
+                    "failure_reason": str(oom_report.get("failure_reason", "cuda_oom")),
+                    "error": str(oom_report.get("error", "")),
+                    "gpu_info": oom_report.get("gpu_info"),
+                }
+            else:
+                rec = next(iter(completed.values()), {})
+                alloc_gb = float(rec.get("peak_vram_allocated_gb", 0.0))
+                res_gb = float(rec.get("peak_vram_reserved_gb", alloc_gb))
+                peak_gb = max(alloc_gb, res_gb)
+                results[prec_str] = {
+                    "precision": prec_str,
+                    "fits_in_16gb_t4": bool(peak_gb <= 16.0),
+                    "peak_vram_allocated_gb": alloc_gb,
+                    "peak_vram_reserved_gb": res_gb,
+                    "peak_vram_gb": round(peak_gb, 4),
+                    "t4_tokens_per_sec": float(rec.get("tokens_per_second", 0.0)),
+                    "wall_time_s": float(rec.get("wall_time_s", 0.0)),
+                    "generated_tokens": int(rec.get("total_generated_tokens", 0)),
+                    "oom_on_gpu": False,
+                    "t4_incompatible": False,
+                    "failure_reason": None,
+                    "error": None,
+                    "gpu_name": rec.get("gpu_name"),
+                    "device_sm": rec.get("device_sm"),
+                }
+
+    payload = {
+        "phase": "t4_probe",
+        "probe_prompt_id": str(quant_prompts[0]["prompt_id"]),
+        "max_new_tokens": max_toks,
+        "precisions": results,
+    }
+    probe_path = atomic_write_json(out_dir / "tier4_t4_hardware_probe.json", payload)
+    print(f"[tier4-t4-probe] Saved T4 hardware probe -> {probe_path}", flush=True)
+    for p_k, r_v in results.items():
+        print(
+            f"  - {p_k:4s}: fits_16gb_t4={r_v['fits_in_16gb_t4']} | peak_vram={r_v['peak_vram_gb']:.2f} GB | "
+            f"t4_tok/s={r_v['t4_tokens_per_sec']} | err={r_v['failure_reason']}",
+            flush=True,
+        )
+    if args.auto_unassign or should_auto_unassign(default=False):
+        unassign_colab_runtime(enabled=True, delay_seconds=5.0)
+    return payload
 
 
 def run_phase_quant_t4(args: argparse.Namespace) -> dict[str, Any]:
@@ -1260,24 +1373,37 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
         live_ds = _build_subset_ds(live550_jsonl, live550_jsonl, live550_jsonl, s_t1_ids, s_t2_ids, s_t3_ids)
         trunc_rows = list(trunc_rows) + evaluate_live_truncation_verification(live_ds, trunc_rows)
 
-    # 3. Quantization (bf16 cached reference vs available int8/nf4 on exact quant_subset + any T4 OOM reports)
+    # 3. Quantization (bf16 cached reference vs available int8/nf4 on exact quant_subset + T4 probe & OOM reports)
     bf16_quant_ds = _build_subset_ds(artifacts["tier1_ckpt"], artifacts["tier2_ckpt"], artifacts["tier3_ckpt"], q_t1_ids, q_t2_ids, q_t3_ids)
     quant_map: dict[str, list[TierEvalDataset]] = {}
     oom_reports: dict[str, dict[str, Any]] = {}
+    t4_probe_reports: dict[str, dict[str, Any]] = {}
+    probe_json_p = out_dir / "tier4_t4_hardware_probe.json"
+    if probe_json_p.is_file():
+        probe_payload = json.loads(probe_json_p.read_text(encoding="utf-8"))
+        if isinstance(probe_payload.get("precisions"), Mapping):
+            for pk, pv in probe_payload["precisions"].items():
+                if isinstance(pv, Mapping):
+                    t4_probe_reports[str(pk)] = dict(pv)
     if bf16_quant_ds:
         quant_map["bf16"] = bf16_quant_ds
     for prec in ("int8", "nf4"):
         q_jsonl = out_dir / f"quant_{prec}_generations.jsonl"
-        if q_jsonl.is_file():
-            q_ds = _build_subset_ds(q_jsonl, q_jsonl, q_jsonl, q_t1_ids, q_t2_ids, q_t3_ids)
+        q_uniq_jsonl = out_dir / f"quant_{prec}_unique_generations.jsonl"
+        # Use fanned-out generations if present, else fall back to partial unique checkpoint seamlessly
+        src_q = q_jsonl if q_jsonl.is_file() else (q_uniq_jsonl if q_uniq_jsonl.is_file() else None)
+        if src_q is not None:
+            q_ds = _build_subset_ds(src_q, src_q, src_q, q_t1_ids, q_t2_ids, q_t3_ids)
             if q_ds:
                 quant_map[prec] = q_ds
         t4_oom_p = out_dir / f"quant_{prec}_t4_oom.json"
         if t4_oom_p.is_file():
             oom_reports[prec] = json.loads(t4_oom_p.read_text(encoding="utf-8"))
     quant_rows = (
-        evaluate_quantization_ablation(quant_map, oom_reports=oom_reports)
-        if (len(quant_map) >= 2 or oom_reports)
+        evaluate_quantization_ablation(
+            quant_map, oom_reports=oom_reports, t4_probe_reports=t4_probe_reports
+        )
+        if (len(quant_map) >= 2 or oom_reports or t4_probe_reports)
         else []
     )
 
@@ -1336,7 +1462,12 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
         prior_mode_rows=prior_rows,
         probe_manifest=manifest,
         gate6_summary=gate6,
-        extra_metadata={"phase": "eval_cpu", "tier2_decoder_zero_leakage": "tahoe", "t4_oom_reports": oom_reports},
+        extra_metadata={
+            "phase": "eval_cpu",
+            "tier2_decoder_zero_leakage": "tahoe",
+            "t4_oom_reports": oom_reports,
+            "t4_hardware_probe": t4_probe_reports,
+        },
     )
     print(
         f"[tier4-eval] Gate 6 status={gate6['status']} | passed={gate6['passed']} | "
@@ -1351,17 +1482,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     args, _ = parser.parse_known_args(argv)
     if args.phase == "posthoc_cpu":
         run_phase_posthoc_cpu(args)
+    elif args.phase == "t4_probe":
+        run_phase_t4_probe(args)
     elif args.phase == "quant_t4":
         run_phase_quant_t4(args)
     elif args.phase == "quant_l4":
         run_phase_quant_l4(args)
     elif args.phase == "sensitivity_l4":
         run_phase_sensitivity_l4(args)
+    elif args.phase == "l4_all":
+        orig_unassign = bool(args.auto_unassign)
+        args.auto_unassign = False
+        run_phase_quant_l4(args)
+        args.auto_unassign = orig_unassign
+        run_phase_sensitivity_l4(args)
     elif args.phase == "eval_cpu":
         run_phase_eval_cpu(args)
     else:
         run_phase_posthoc_cpu(args)
-        run_phase_quant_t4(args)
+        run_phase_t4_probe(args)
+        run_phase_quant_l4(args)
         run_phase_sensitivity_l4(args)
         run_phase_eval_cpu(args)
     return 0

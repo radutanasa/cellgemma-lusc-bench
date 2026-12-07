@@ -797,16 +797,19 @@ def evaluate_quantization_ablation(
     *,
     reference_precision: str = "bf16",
     oom_reports: Mapping[str, Mapping[str, Any]] | None = None,
+    t4_probe_reports: Mapping[str, Mapping[str, Any]] | None = None,
     device: str = "cpu",
 ) -> list[dict[str, Any]]:
-    """Evaluate `bf16` reference vs `int8` and `nf4` quantization accuracy, VRAM, and T4 fit."""
+    """Evaluate `bf16` reference vs `int8` and `nf4` quantization accuracy, VRAM, and T4 hardware probe."""
     raw_rows: list[dict[str, Any]] = []
     ref_by_tier: dict[str, dict[str, Any]] = {}
     oom_map = {str(k): dict(v) for k, v in (oom_reports or {}).items()}
+    probe_map = {str(k): dict(v) for k, v in (t4_probe_reports or {}).items()}
 
     for precision, ds_list in datasets_by_precision.items():
         prec_key = str(precision)
         oom_info = oom_map.get(prec_key)
+        probe_info = probe_map.get(prec_key)
         for ds in ds_list:
             if not ds.item_ids:
                 continue
@@ -818,7 +821,40 @@ def evaluate_quantization_ablation(
                 is_leakage_control=ds.is_leakage_control or None,
             )
             tele = _summarize_telemetry(ds.telemetry_by_id, ds.item_ids)
-            t4_oom = bool(oom_info and (oom_info.get("oom_on_gpu") or oom_info.get("t4_incompatible")))
+            t4_oom = bool(
+                (oom_info and (oom_info.get("oom_on_gpu") or oom_info.get("t4_incompatible")))
+                or (probe_info and (probe_info.get("oom_on_gpu") or probe_info.get("t4_incompatible")))
+            )
+            t4_peak_vram = float("nan")
+            t4_tps = float("nan")
+            if probe_info is not None:
+                if probe_info.get("peak_vram_gb") is not None:
+                    t4_peak_vram = float(probe_info["peak_vram_gb"])
+                if probe_info.get("t4_tokens_per_sec") is not None:
+                    t4_tps = float(probe_info["t4_tokens_per_sec"])
+                if probe_info.get("fits_in_16gb_t4") is not None:
+                    tele["fits_in_16gb_t4"] = bool(probe_info["fits_in_16gb_t4"])
+            else:
+                # Extract T4 telemetry directly from T4-tagged (or float32-compute) JSONL rows if present
+                t4_vrams: list[float] = []
+                t4_speeds: list[float] = []
+                for iid in ds.item_ids:
+                    t_rec = ds.telemetry_by_id.get(iid) or {}
+                    gname = str(t_rec.get("gpu_name") or "").upper()
+                    is_t4_row = ("T4" in gname) or (
+                        not gname and str(t_rec.get("bnb_4bit_compute_dtype") or "") == "float32"
+                    )
+                    if is_t4_row:
+                        if t_rec.get("peak_vram_reserved_gb") is not None:
+                            t4_vrams.append(float(t_rec["peak_vram_reserved_gb"]))
+                        elif t_rec.get("peak_vram_allocated_gb") is not None:
+                            t4_vrams.append(float(t_rec["peak_vram_allocated_gb"]))
+                        if t_rec.get("tokens_per_second") is not None:
+                            t4_speeds.append(float(t_rec["tokens_per_second"]))
+                if t4_vrams:
+                    t4_peak_vram = float(max(t4_vrams))
+                if t4_speeds:
+                    t4_tps = _finite_mean(t4_speeds)
             if t4_oom:
                 tele["fits_in_16gb_t4"] = False
             row = {
@@ -835,16 +871,21 @@ def evaluate_quantization_ablation(
                 "mean_parsed_genes": mean_genes,
                 "truncation_rate": trunc_rate,
                 "t4_oom": t4_oom,
+                "t4_peak_vram_gb": t4_peak_vram,
+                "t4_tokens_per_sec": t4_tps,
                 **tele,
             }
             if prec_key == reference_precision:
                 ref_by_tier[ds.tier_name] = row
             raw_rows.append(row)
 
-    # Also emit explicit OOM rows for precisions that OOMed on T4 and have no fallback checkpoint yet
+    # Also emit explicit rows for precisions that only have a T4 OOM/probe failure without full L4 accuracy yet
     evaluated_precs = {str(r["precision"]) for r in raw_rows}
-    for prec_key, oom_info in oom_map.items():
-        if prec_key in evaluated_precs or not (oom_info.get("oom_on_gpu") or oom_info.get("t4_incompatible")):
+    for prec_key in sorted(set(oom_map.keys()) | set(probe_map.keys())):
+        if prec_key in evaluated_precs:
+            continue
+        info = probe_map.get(prec_key) or oom_map.get(prec_key) or {}
+        if not (info.get("oom_on_gpu") or info.get("t4_incompatible")):
             continue
         raw_rows.append(
             {
@@ -861,8 +902,10 @@ def evaluate_quantization_ablation(
                 "mean_parsed_genes": float("nan"),
                 "truncation_rate": float("nan"),
                 "t4_oom": True,
-                "peak_vram_allocated_gb": float(oom_info.get("peak_vram_allocated_gb", float("nan"))),
-                "peak_vram_reserved_gb": float(oom_info.get("peak_vram_reserved_gb", float("nan"))),
+                "t4_peak_vram_gb": float(info.get("peak_vram_gb", info.get("peak_vram_reserved_gb", float("nan")))),
+                "t4_tokens_per_sec": float(info.get("t4_tokens_per_sec", float("nan"))),
+                "peak_vram_allocated_gb": float(info.get("peak_vram_allocated_gb", float("nan"))),
+                "peak_vram_reserved_gb": float(info.get("peak_vram_reserved_gb", float("nan"))),
                 "fits_in_16gb_t4": False,
                 "mean_latency_s_per_prompt": float("nan"),
                 "tokens_per_second": float("nan"),
@@ -1053,15 +1096,24 @@ def evaluate_gate6_summary(
         sub = [r for r in quantization_rows if str(r["precision"]) == prec]
         allocs = [float(r["peak_vram_allocated_gb"]) for r in sub if np.isfinite(float(r.get("peak_vram_allocated_gb", float("nan"))))]
         resvs = [float(r["peak_vram_reserved_gb"]) for r in sub if np.isfinite(float(r.get("peak_vram_reserved_gb", float("nan"))))]
+        t4_vrams = [float(r["t4_peak_vram_gb"]) for r in sub if np.isfinite(float(r.get("t4_peak_vram_gb", float("nan"))))]
+        t4_tps_vals = [float(r["t4_tokens_per_sec"]) for r in sub if np.isfinite(float(r.get("t4_tokens_per_sec", float("nan"))))]
         any_t4_oom = any(bool(r.get("t4_oom", False)) for r in sub)
+        explicit_fits = [r.get("fits_in_16gb_t4") for r in sub if r.get("fits_in_16gb_t4") is not None]
         fits_val = (
             False
             if any_t4_oom
-            else (bool(max(allocs + resvs) <= DEFAULT_T4_VRAM_BUDGET_GB) if (allocs or resvs) else None)
+            else (
+                bool(all(explicit_fits))
+                if explicit_fits
+                else (bool(max(allocs + resvs) <= DEFAULT_T4_VRAM_BUDGET_GB) if (allocs or resvs) else None)
+            )
         )
         t4_vram_summary[prec] = {
             "max_peak_vram_allocated_gb": max(allocs) if allocs else float("nan"),
             "max_peak_vram_reserved_gb": max(resvs) if resvs else float("nan"),
+            "t4_peak_vram_gb": max(t4_vrams) if t4_vrams else float("nan"),
+            "t4_tokens_per_sec": _finite_mean(t4_tps_vals),
             "t4_oom": any_t4_oom,
             "fits_in_16gb_t4": fits_val,
             "mean_delta_pearson_vs_bf16": _finite_mean(
