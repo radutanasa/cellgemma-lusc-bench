@@ -63,15 +63,35 @@ def normalize_prior_mode(prior_mode: str) -> str:
     return PRIOR_MODE_ALIASES[key]
 
 
-def canonicalize_smiles(smiles: str) -> str:
-    """Return RDKit canonical SMILES when rdkit is installed, else stripped input."""
+def require_rdkit() -> str:
+    """Verify `rdkit>=2024.3.1` is importable and return its version, failing loudly if absent."""
+    try:
+        import rdkit  # type: ignore[import-not-found]
+        from rdkit import Chem  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "rdkit>=2024.3.1 is required for canonical CellGemma SMILES (README Best Practice #4). "
+            "Install with: pip install 'rdkit>=2024.3.1'"
+        ) from exc
+    if not hasattr(Chem, "MolFromSmiles") or not hasattr(Chem, "MolToSmiles"):
+        raise RuntimeError("Installed rdkit package is missing Chem.MolFromSmiles/MolToSmiles.")
+    return str(getattr(rdkit, "__version__", "unknown"))
+
+
+def canonicalize_smiles(smiles: str, *, allow_fallback: bool = False) -> str:
+    """Return RDKit canonical SMILES, failing loudly if `rdkit` is missing unless `allow_fallback=True`."""
     cleaned = smiles.strip()
     if not cleaned:
         raise ValueError("SMILES string must not be empty.")
     try:
         from rdkit import Chem  # type: ignore[import-not-found]
-    except ImportError:
-        return cleaned
+    except ImportError as exc:
+        if allow_fallback:
+            return cleaned
+        raise RuntimeError(
+            "rdkit>=2024.3.1 is required to canonicalize drug SMILES for CellGemma prompts "
+            "(silent Kekulized fallback is disabled). Install with: pip install 'rdkit>=2024.3.1'"
+        ) from exc
     mol = Chem.MolFromSmiles(cleaned)
     if mol is None:
         raise ValueError(f"Invalid SMILES string: {smiles!r}")

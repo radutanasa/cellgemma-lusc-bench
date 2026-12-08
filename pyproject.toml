@@ -40,6 +40,7 @@ gpu = [
   "vllm>=0.9.0",
   "bitsandbytes>=0.45.0",
   "torchao>=0.15.0",
+  "rdkit>=2024.3.1",
 ]
 bio = [
   "anndata>=0.10.0",
@@ -68,6 +69,7 @@ dev = [
   "nbformat>=5.10.0",
   "torch>=2.5.0",
   "safetensors>=0.5.0",
+  "rdkit>=2024.3.1",
   "xlrd>=2.0.1",
   "openpyxl>=3.1.0",
   "h5py>=3.10.0",

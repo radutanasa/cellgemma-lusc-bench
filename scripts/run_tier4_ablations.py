@@ -99,7 +99,9 @@ from cellgemma_lusc.inference.vllm_runner import (  # noqa: E402
 )
 from cellgemma_lusc.prompts.builder import (  # noqa: E402
     build_prompt,
+    canonicalize_smiles,
     format_drug_perturbation,
+    require_rdkit,
 )
 from cellgemma_lusc.prompts.tier2_prompts import (  # noqa: E402
     BONUS_STRATA,
@@ -217,7 +219,11 @@ def resolve_drive_artifacts(drive_root: Path, args: argparse.Namespace) -> dict[
     }
 
 
-def _load_generations_index(path: Path) -> tuple[dict[str, list[str]], dict[str, list[bool]], dict[str, dict[str, Any]]]:
+def _load_generations_index(
+    path: Path,
+    *,
+    allowed_hashes: set[str] | None = None,
+) -> tuple[dict[str, list[str]], dict[str, list[bool]], dict[str, dict[str, Any]]]:
     gens: dict[str, list[str]] = {}
     truncs: dict[str, list[bool]] = {}
     teles: dict[str, dict[str, Any]] = {}
@@ -225,6 +231,10 @@ def _load_generations_index(path: Path) -> tuple[dict[str, list[str]], dict[str,
         return gens, truncs, teles
     for rec in JsonlCheckpointStore(path).iter_records():
         meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+        if allowed_hashes is not None:
+            rec_hash = str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
+            if rec_hash not in allowed_hashes:
+                continue
         keys = [
             str(rec.get("prompt_id") or "").strip(),
             str(rec.get("contrast_id") or "").strip(),
@@ -293,9 +303,10 @@ def _build_tier1_eval_dataset(
     mean_deltas: Mapping[str, float],
     *,
     subset_ids: set[str] | None = None,
+    allowed_hashes: set[str] | None = None,
     decoder_name: str = "tahoe",
 ) -> TierEvalDataset | None:
-    gens_idx, trunc_idx, tele_idx = _load_generations_index(ckpt_path)
+    gens_idx, trunc_idx, tele_idx = _load_generations_index(ckpt_path, allowed_hashes=allowed_hashes)
     mean_vec = _align_mean_vec(bundle.genes, mean_deltas)
     item_ids, ctrl_rows, base_rows, true_rows = [], [], [], []
     gens_map, trunc_map, tele_map = {}, {}, {}
@@ -344,11 +355,12 @@ def _build_tier2_eval_dataset(
     mean_deltas: Mapping[str, float],
     *,
     subset_ids: set[str] | None = None,
+    allowed_hashes: set[str] | None = None,
     prior_mode: str = "mean_global",
     decoder_name: str = "tahoe",
 ) -> TierEvalDataset | None:
     """Build strictly zero-leakage Tier 2 eval dataset using pretrained `tahoe` (never in-sample `lusc_bulk`)."""
-    gens_idx, trunc_idx, tele_idx = _load_generations_index(ckpt_path)
+    gens_idx, trunc_idx, tele_idx = _load_generations_index(ckpt_path, allowed_hashes=allowed_hashes)
     mean_vec = _align_mean_vec(bundle.genes, mean_deltas)
     is_uncond = prior_mode in ("unconditioned", "no_prior")
     oh = task_one_hot("unconditioned" if is_uncond else "mean_global")
@@ -411,10 +423,11 @@ def _build_tier3_eval_dataset(
     mean_deltas: Mapping[str, float],
     *,
     subset_ids: set[str] | None = None,
+    allowed_hashes: set[str] | None = None,
     prior_mode: str = "unconditioned",
     decoder_name: str = "tisch",
 ) -> TierEvalDataset | None:
-    gens_idx, trunc_idx, tele_idx = _load_generations_index(ckpt_path)
+    gens_idx, trunc_idx, tele_idx = _load_generations_index(ckpt_path, allowed_hashes=allowed_hashes)
     is_uncond = prior_mode in ("unconditioned", "no_prior")
     oh = task_one_hot("unconditioned" if is_uncond else "mean_global")
     validate_decoder_task_one_hot(decoder, oh)
@@ -502,6 +515,7 @@ def _build_probe_prompts(
     tier3_prior_mode: str = "unconditioned",
 ) -> list[dict[str, Any]]:
     """Construct deduplicable cross-tier prompt items for a manifest or `quant_subset` slice."""
+    rdkit_ver = require_rdkit()
     items: list[dict[str, Any]] = []
 
     if tier1_bundle is not None and manifest_slice.get("tier1"):
@@ -531,6 +545,8 @@ def _build_probe_prompts(
                     "tier": "tier1",
                     "top_k": int(top_k),
                     "prior_mode": "mean_global",
+                    "smiles_canonicalized": True,
+                    "rdkit_version": rdkit_ver,
                     "prompt": prompt,
                     "prompt_sha256": _sha256_text(prompt),
                 }
@@ -559,6 +575,8 @@ def _build_probe_prompts(
                         "tier": "tier2",
                         "top_k": int(top_k),
                         "prior_mode": tier2_prior_mode,
+                        "smiles_canonicalized": True,
+                        "rdkit_version": rdkit_ver,
                         "prompt": p_txt,
                         "prompt_sha256": _sha256_text(p_txt),
                     }
@@ -602,6 +620,8 @@ def _build_probe_prompts(
                         "compartment": rec.compartment,
                         "top_k": int(top_k),
                         "prior_mode": tier3_prior_mode,
+                        "smiles_canonicalized": True,
+                        "rdkit_version": rdkit_ver,
                         "prompt": p_txt,
                         "prompt_sha256": compute_prompt_sha256(p_txt),
                     }
@@ -618,7 +638,7 @@ def _dedup_and_fanout_run(
     unique_jsonl: Path,
     resume: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Run generation only on unique `prompt_sha256` entries, then fan out atomically to all items."""
+    """Run generation strictly on uncached `prompt_sha256` entries, then fan out cleanly to active items."""
     if not resume:
         for p in (out_jsonl, unique_jsonl):
             if p.exists():
@@ -638,22 +658,45 @@ def _dedup_and_fanout_run(
         }
         for h, grp in groups.items()
     ]
+    active_hashes = set(groups.keys())
+
+    # Strict content-hash resume: reuse exact prompt_sha256 matches, never reuse stale hashes
+    existing_by_hash: dict[str, dict[str, Any]] = {}
+    if resume and unique_jsonl.is_file():
+        for rec in JsonlCheckpointStore(unique_jsonl).iter_records():
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+            rec_hash = str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
+            if rec_hash:
+                existing_by_hash[rec_hash] = dict(rec)
+
+    pending_unique = [u for u in unique_items if u["prompt_sha256"] not in existing_by_hash]
+    cache_hits = len(unique_items) - len(pending_unique)
+    stale_invalidated = sum(1 for h in existing_by_hash if h not in active_hashes)
+    print(
+        f"[resume] {out_jsonl.name}: cache_hits={cache_hits} (sha256 match) | "
+        f"stale_invalidated={stale_invalidated} | to_run={len(pending_unique)}",
+        flush=True,
+    )
     print(
         f"[tier4] Dedup: {len(prompt_items)} probe items -> {len(unique_items)} unique prompts ({out_jsonl.name})",
         flush=True,
     )
-    raw_res = run_unique_fn(unique_items, unique_jsonl)
-    if isinstance(raw_res, tuple) and len(raw_res) == 2:
-        completed_unique, oom_report = raw_res
-    else:
-        completed_unique, oom_report = raw_res, None
 
-    by_hash: dict[str, dict[str, Any]] = {}
-    for rec in completed_unique.values():
-        meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
-        h = str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
-        if h:
-            by_hash[h] = dict(rec)
+    oom_report: dict[str, Any] | None = None
+    by_hash: dict[str, dict[str, Any]] = {
+        h: dict(rec) for h, rec in existing_by_hash.items() if h in active_hashes
+    }
+    if pending_unique:
+        raw_res = run_unique_fn(pending_unique, unique_jsonl)
+        if isinstance(raw_res, tuple) and len(raw_res) == 2:
+            completed_unique, oom_report = raw_res
+        else:
+            completed_unique, oom_report = raw_res, None
+        for rec in completed_unique.values():
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+            h = str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
+            if h and h in active_hashes:
+                by_hash[h] = dict(rec)
 
     fanned: list[dict[str, Any]] = []
     for it in prompt_items:
@@ -795,9 +838,11 @@ def _ensure_probe_manifest_and_prompts(
     tisch_md: Mapping[str, float],
     hf_token: str | None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load or build `tier4_probe_manifest.json` (with 30-prompt `quant_subset`) and prompt JSONLs."""
+    """Load or build RDKit-canonical `tier4_probe_manifest.json` (30-prompt `quant_subset`) and prompt JSONLs."""
+    rdkit_ver = require_rdkit()
     manifest_path = out_dir / "tier4_probe_manifest.json"
     need_rebuild = True
+    prompts_need_rebuild = False
     manifest: dict[str, Any] = {}
     if manifest_path.is_file():
         loaded = load_probe_manifest(manifest_path)
@@ -817,13 +862,56 @@ def _ensure_probe_manifest_and_prompts(
             seed=int(args.seed),
         )
         save_probe_manifest(manifest, manifest_path)
+        prompts_need_rebuild = True
+    else:
+        # Upgrade any pre-RDKit manifest in-place (preserving exact item selection) and force prompt rebuild
+        manifest_dirty = (
+            manifest.get("smiles_canonicalized") is not True
+            or manifest.get("rdkit_version") != rdkit_ver
+        )
+        for slice_t1 in (
+            manifest.get("tier1", []),
+            manifest.get("quant_subset", {}).get("tier1", []),
+        ):
+            for entry in slice_t1:
+                raw_smi = str(entry.get("smiles", "")).strip()
+                if raw_smi:
+                    can_smi = canonicalize_smiles(raw_smi)
+                    if can_smi != raw_smi:
+                        entry["smiles"] = can_smi
+                        manifest_dirty = True
+        if manifest_dirty:
+            manifest["schema_version"] = "1.1"
+            manifest["smiles_canonicalized"] = True
+            manifest["rdkit_version"] = rdkit_ver
+            save_probe_manifest(manifest, manifest_path)
+            prompts_need_rebuild = True
+            print(
+                f"[tier4] Canonicalized manifest SMILES with rdkit=={rdkit_ver}; rebuilding prompt JSONLs.",
+                flush=True,
+            )
+
+    def _prompts_valid_canonical(recs: Sequence[Mapping[str, Any]]) -> bool:
+        if not recs:
+            return False
+        return all(
+            rec.get("smiles_canonicalized") is True
+            and bool(rec.get("rdkit_version"))
+            and str(rec.get("prompt_sha256") or "") == _sha256_text(str(rec.get("prompt") or ""))
+            for rec in recs
+        )
 
     full_prompts_path = out_dir / "tier4_probe_prompts.jsonl"
     quant_prompts_path = out_dir / "tier4_quant_prompts.jsonl"
 
     kg: dict[str, str] | None = None
-    if full_prompts_path.is_file() and getattr(args, "resume", True) and not need_rebuild:
-        full_prompts = _load_jsonl_list(full_prompts_path)
+    loaded_full = (
+        _load_jsonl_list(full_prompts_path)
+        if (full_prompts_path.is_file() and getattr(args, "resume", True) and not prompts_need_rebuild)
+        else []
+    )
+    if _prompts_valid_canonical(loaded_full):
+        full_prompts = loaded_full
     else:
         kg = _load_optional_kg(args, hf_token) if t2_b is not None else None
         full_prompts = _build_probe_prompts(
@@ -838,8 +926,13 @@ def _ensure_probe_manifest_and_prompts(
         )
         _atomic_write_jsonl(full_prompts, full_prompts_path)
 
-    if quant_prompts_path.is_file() and getattr(args, "resume", True) and not need_rebuild:
-        quant_prompts = _load_jsonl_list(quant_prompts_path)
+    loaded_quant = (
+        _load_jsonl_list(quant_prompts_path)
+        if (quant_prompts_path.is_file() and getattr(args, "resume", True) and not prompts_need_rebuild)
+        else []
+    )
+    if _prompts_valid_canonical(loaded_quant):
+        quant_prompts = loaded_quant
     else:
         if kg is None and t2_b is not None:
             kg = _load_optional_kg(args, hf_token)
@@ -1303,9 +1396,14 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
     tahoe_dec, tahoe_md = _load_pretrained_cpu("tahoe", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
     tisch_dec, tisch_md = _load_pretrained_cpu("tisch", model_id=args.model_id, hf_cache_dir=args.hf_cache_dir, hf_token=hf_token)
 
-    manifest, _, _ = _ensure_probe_manifest_and_prompts(
+    manifest, _, quant_prompts = _ensure_probe_manifest_and_prompts(
         args, out_dir, t1_b, t2_b, t3_bs, tahoe_md, tisch_md, hf_token
     )
+    active_quant_hashes = {
+        str(p.get("prompt_sha256") or "").strip()
+        for p in quant_prompts
+        if str(p.get("prompt_sha256") or "").strip()
+    } or None
     q_slice = manifest["quant_subset"]
     q_t1_ids = {str(x["item_id"]) for x in q_slice.get("tier1", [])}
     q_t2_ids = {str(x["item_id"]) for x in q_slice.get("tier2", [])}
@@ -1323,19 +1421,21 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
         ids_t1: set[str],
         ids_t2: set[str],
         ids_t3: set[str],
+        *,
+        allowed_hashes: set[str] | None = None,
     ) -> list[TierEvalDataset]:
         ds_list: list[TierEvalDataset] = []
         if t1_b is not None and ckpt_t1 is not None and ckpt_t1.is_file():
-            d1 = _build_tier1_eval_dataset(t1_b, ckpt_t1, tahoe_dec, tahoe_md, subset_ids=ids_t1, decoder_name="tahoe")
+            d1 = _build_tier1_eval_dataset(t1_b, ckpt_t1, tahoe_dec, tahoe_md, subset_ids=ids_t1, allowed_hashes=allowed_hashes, decoder_name="tahoe")
             if d1 is not None:
                 ds_list.append(d1)
         if t2_b is not None and ckpt_t2 is not None and ckpt_t2.is_file():
             # Strictly zero-leakage pretrained `tahoe` (never in-sample `lusc_bulk`)
-            d2 = _build_tier2_eval_dataset(t2_b, ckpt_t2, tahoe_dec, tahoe_md, subset_ids=ids_t2, decoder_name="tahoe")
+            d2 = _build_tier2_eval_dataset(t2_b, ckpt_t2, tahoe_dec, tahoe_md, subset_ids=ids_t2, allowed_hashes=allowed_hashes, decoder_name="tahoe")
             if d2 is not None:
                 ds_list.append(d2)
         if t3_bs and ckpt_t3 is not None and ckpt_t3.is_file():
-            d3 = _build_tier3_eval_dataset(t3_bs, ckpt_t3, tisch_dec, tisch_md, subset_ids=ids_t3, prior_mode="unconditioned", decoder_name="tisch")
+            d3 = _build_tier3_eval_dataset(t3_bs, ckpt_t3, tisch_dec, tisch_md, subset_ids=ids_t3, allowed_hashes=allowed_hashes, prior_mode="unconditioned", decoder_name="tisch")
             if d3 is not None:
                 ds_list.append(d3)
         return ds_list
@@ -1371,11 +1471,24 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
         repeat_rows = evaluate_repeat_m_ablation(full_datasets, m_grid=args.repeat_m_grid, seed=int(args.seed))
         trunc_rows = evaluate_truncation_ablation(full_datasets, budgets=args.truncation_budgets, tokenizer=tok)
 
-    # 2. Live 550-token truncation verification (matched to sensitivity subset)
+    # Pre-build matched-subset bf16 reference for live_550 & sensitivity (n=10 vs n=10 apples-to-apples)
+    bf16_sens_ds = _build_subset_ds(artifacts["tier1_ckpt"], artifacts["tier2_ckpt"], artifacts["tier3_ckpt"], s_t1_ids, s_t2_ids, s_t3_ids)
+
+    # 2. Live 550-token truncation verification (matched to sensitivity subset + matched n=10 bf16 8192 ref)
     live550_jsonl = out_dir / "tier4_live_trunc550_generations.jsonl"
     if live550_jsonl.is_file():
-        live_ds = _build_subset_ds(live550_jsonl, live550_jsonl, live550_jsonl, s_t1_ids, s_t2_ids, s_t3_ids)
-        trunc_rows = list(trunc_rows) + evaluate_live_truncation_verification(live_ds, trunc_rows)
+        live_ds = _build_subset_ds(
+            live550_jsonl,
+            live550_jsonl,
+            live550_jsonl,
+            s_t1_ids,
+            s_t2_ids,
+            s_t3_ids,
+            allowed_hashes=active_quant_hashes if args.use_quant_subset_for_sensitivity else None,
+        )
+        trunc_rows = list(trunc_rows) + evaluate_live_truncation_verification(
+            live_ds, trunc_rows, matched_subset_bf16_datasets=bf16_sens_ds
+        )
 
     # 3. Quantization (bf16 cached reference vs available int8/nf4 on exact quant_subset + T4 probe & OOM reports)
     bf16_quant_ds = _build_subset_ds(artifacts["tier1_ckpt"], artifacts["tier2_ckpt"], artifacts["tier3_ckpt"], q_t1_ids, q_t2_ids, q_t3_ids)
@@ -1394,10 +1507,12 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
     for prec in ("int8", "nf4"):
         q_jsonl = out_dir / f"quant_{prec}_generations.jsonl"
         q_uniq_jsonl = out_dir / f"quant_{prec}_unique_generations.jsonl"
-        # Use fanned-out generations if present, else fall back to partial unique checkpoint seamlessly
+        # Use fanned-out generations if present, else fall back to partial unique checkpoint strictly filtered by active canonical hashes
         src_q = q_jsonl if q_jsonl.is_file() else (q_uniq_jsonl if q_uniq_jsonl.is_file() else None)
         if src_q is not None:
-            q_ds = _build_subset_ds(src_q, src_q, src_q, q_t1_ids, q_t2_ids, q_t3_ids)
+            q_ds = _build_subset_ds(
+                src_q, src_q, src_q, q_t1_ids, q_t2_ids, q_t3_ids, allowed_hashes=active_quant_hashes
+            )
             if q_ds:
                 quant_map[prec] = q_ds
         t4_oom_p = out_dir / f"quant_{prec}_t4_oom.json"
@@ -1412,7 +1527,6 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # 4. Top-K sensitivity (K=1000 cached ref vs available K=250, 500 on exact sensitivity subset)
-    bf16_sens_ds = _build_subset_ds(artifacts["tier1_ckpt"], artifacts["tier2_ckpt"], artifacts["tier3_ckpt"], s_t1_ids, s_t2_ids, s_t3_ids)
     topk_map: dict[int, list[TierEvalDataset]] = {}
     if bf16_sens_ds:
         topk_map[1000] = bf16_sens_ds
@@ -1469,6 +1583,8 @@ def run_phase_eval_cpu(args: argparse.Namespace) -> dict[str, Any]:
         extra_metadata={
             "phase": "eval_cpu",
             "tier2_decoder_zero_leakage": "tahoe",
+            "smiles_canonicalized": True,
+            "rdkit_version": str(manifest.get("rdkit_version", "")),
             "t4_oom_reports": oom_reports,
             "t4_hardware_probe": t4_probe_reports,
         },

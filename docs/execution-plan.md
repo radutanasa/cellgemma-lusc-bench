@@ -4,7 +4,7 @@
 
 Companion live dataset audits: [`tier2-geo-audit.md`](./tier2-geo-audit.md) | [`tier3-clinical-geo-audit.md`](./tier3-clinical-geo-audit.md)
 
-Every accession, file size, model weight path, decoder contract, and verification metric below is grounded directly in primary sources (Hugging Face API, NCBI GEO FTP, TISCH2 gallery, the CellGemma technical report, and verified live Colab runs through commit `d14557e7`).
+Every accession, file size, model weight path, decoder contract, and verification metric below is grounded directly in primary sources (Hugging Face API, NCBI GEO FTP, TISCH2 gallery, the CellGemma technical report, and verified live Colab runs across Tiers 1–4).
 
 ---
 
@@ -17,9 +17,9 @@ Every accession, file size, model weight path, decoder contract, and verificatio
   2. **Assay-Adapted Bulk `ExpressionDecoder` Calibration (Tier 2 Calibration):** CellGemma Report Fig. A.10 showed asymmetric penalty $\alpha=50$ helps sparse scRNA-seq (`Tahoe`, `Norman`) but degrades dense bulk RNA-seq (`L1000`). We train leakage-free nested **LOSO** and **LOCO** LUSC bulk `ExpressionDecoder`s sweeping $\alpha \in \{1, 5, 10, 25, 50\}$ and quantifying Stage 1 exposure bias (`cellgemma_generated` vs `ground_truth_ranked`).
   3. **Empirical T-Cell-Stratified Clinical Leakage Control (Tier 3):** Directly quantifies metric inflation ($\Delta_{\text{leak}}$) on CellGemma's training-contaminated NSCLC cohort **`GSE176021`** (`NSCLC_GSE176021_aPD1`; 4 paired LUSC, 138,759 FACS-sorted CD3+ T cells) vs strictly unseen neoadjuvant chemo-immunotherapy cohorts **`GSE207422`** (Hu et al., *Genome Medicine* 2023) and **`GSE243013`** (Liu et al., *Cell* 2025; 151 clean anti-PD-1 + chemo LUSC + 7 chemo-only comparator) paired with untreated 10x primary LUSC immune cells from **`GSE154826`** (Leader, Grout, Merad et al., *Cancer Cell* 2021; replacing TISCH2-leaked `GSE148071`).
   4. **Honest Single-GPU Baseline Suite (B1–B5):** Unperturbed Control, Mean-Shift (pretrained + LOSO/LOCO), **Residual MLP** (which beat CellGemma on TISCH Cross-Study in Report Fig. A.8), **Rhaister** (ALS + diagonal ridge), and **LINCS CMap/L1000** (361 `HCC15` `LINCS2020` signatures).
-  5. **Quantization, Truncation & Prompt-Sensitivity Audit (Tier 4, Planned):** Benchmarks `bf16`/`int8`/`nf4`, `max_new_tokens` truncation (with and without the hidden `>=550` clamp in `engine.py`), top-$K$, repeats $M$, and prior modes.
+  5. **Quantization, Truncation & Prompt-Sensitivity Audit (Tier 4, In Progress):** Benchmarks `bf16` vs TorchAO `int8` vs 4-bit `nf4` (with exact combinatorial matched-$M$ `bf16` evaluation + 16 GB T4 hardware fit probe), `max_new_tokens` truncation (`550..8192`, with and without the hidden `>=550` clamp in `engine.py`, plus live `550` verification), top-$K$ (`250, 500, 1000`), repeats $M \in \{1, 3, 5\}$, and prior modes (`unconditioned` vs `mean_global`).
 
-### Live Verification Gate & Results Dashboard (Commit `d14557e7`)
+### Live Verification Gate & Results Dashboard
 
 | Stage / Gate | Status | Verified Results |
 | :--- | :---: | :--- |
@@ -28,7 +28,7 @@ Every accession, file size, model weight path, decoder contract, and verificatio
 | **Tier 2 Inference, 6-Decoder Sweep & Baselines B1–B5 — Gate 3** | **DONE** | On **`n = 31`** unseen primary bulk LUSC contrasts: in-domain LUSC bulk baselines (**`B2_mean_shift_loso = 0.1661`**, **`B4_rhaister_loco = 0.1518`**, **`B2_mean_shift_loco = 0.1450`**, **`B3_residual_mlp_loso = 0.1434`**) outperform all naive pretrained decoders (best: **`cellgemma_rpe1__replogle_depth_S12142 = 0.1051`**; default **`cellgemma_tahoe = 0.0243–0.0286`**; cross-assay **`B5_lincs_cmap = 0.0026`**). |
 | **Tier 2 Bulk `ExpressionDecoder` Calibration — Gate 4** | **PASS** | Nested CV **`cellgemma_lusc_bulk_loso = 0.1588`** (slope `0.5995`, overprediction `0.0198`) and **`cellgemma_lusc_bulk_loco = 0.1586`** (slope `0.5747`, overprediction `0.0216`), vs **`ground_truth_ranked`** exposure-bias ablation **`0.1243`** (slope `0.3437`, overprediction `0.0750`) — **`+0.0345`** Pearson $\Delta$ lift and **`~3.8×`** lower overprediction. Full-Tier-2 `lusc_bulk` decoder saved on Drive (`results/decoders/lusc_bulk`). |
 | **Tier 3 Clinical LUSC — Gate 5** | **PASS** | Phase A: **`507`** total contrasts (`495` scored + `12` `GSE207422` pre-Tx bulk refs; max `1543.00` norm err `0.000105`). Phase B/C (`495 × 6 = 2,970` rows, `0` NaNs): strong Stage 1 TISCH2 leakage on `GSE176021` (`tisch` $\Delta_{\text{leak}} = +0.3268$ `[+0.1858, +0.4684]`, `tisch_mean_global` $+0.2730$, `tahoe_mean_global` $+0.3142$) vs non-significant `tisch_prior_only` ($+0.0332$) and zero-leak `lusc_bulk` ($+0.0004$); best unseen $r = +0.0544$ (`tahoe_mean_global`) / $+0.0534$ (`tisch_mean_global`); paired `GSE176021` responder AUROC `0.50` across all 6 decoders (`unpaired_shared_donor` guarded to `NaN`). |
-| **Tier 4 Efficiency & Ablations — Gate 6** | **Planned** | Quantization (`bf16` / `int8` / `nf4` on T4), truncation (`31%`–`77%` observed at 8,192 tokens in Tier 3; $\pm 550$ clamp), top-$K$, repeat $M$, and prior ablations + manuscript/release audit. |
+| **Tier 4 Efficiency & Ablations — Gate 6** | **In Progress** | Phase A post-hoc verified (`repeat_m` $M=3$ retains `98.7%` of Tier 1 $M=5$; exact `hf_tokenizer` truncation `550..8192` $\pm 550$ clamp; zero Tier 2 leakage `tahoe`) + T4 16 GB probe PASS (`nf4` `11.21 GB` / `3.74 tok/s`, TorchAO `int8` `12.81 GB` / `3.38 tok/s`, `0` OOM). Re-running `14/30` canonical-SMILES chemical prompts (`16/30` exact SHA-256 cache hits) with enforced `rdkit>=2024.3.1` + matched-$M$ `bf16` + matched-subset `live_550` before final Gate 6 closure. |
 
 ### Tier 3 Clinical LUSC Verified 6-Decoder Results (Gate 5 PASS)
 
@@ -67,8 +67,8 @@ Every accession, file size, model weight path, decoder contract, and verificatio
 
 - **Python / CUDA:** Python `>=3.11`, CUDA `12.4+`, `torch>=2.5.0`, `transformers>=5.20.0`, `accelerate>=1.2.0`, `safetensors>=0.5.0`, `huggingface-hub>=1.0.0`.
 - **Fast Batched Inference (`vLLM`):** Native `Gemma4ForCausalLM` support (`vllm>=0.9.0`) with `enable_prefix_caching=True`, `enforce_eager=True` (default on 22 GiB L4), `VLLM_ENABLE_V1_MULTIPROCESSING=0`, and missing-`cutlass` `minimax_m3` warmup guard (`src/cellgemma_lusc/inference/vllm_runner.py`).
-- **Fallback / Quantization:** HF `model.generate()` (`padding_side="left"`) + `bitsandbytes>=0.45.0` for Tier 4 `int8` and 4-bit `nf4`.
-- **Bioinformatics & Eval:** `scipy`, `pandas`, `scikit-learn`, `rdkit>=2024.3.1`, `gseapy>=1.1.0` (with `GSEAPrerankCache` one-time Enrichr library resolution + exact-content NES caching), `pydeseq2>=0.4.12`, `xlrd>=2.0.1`, `openpyxl>=3.1.0`, `h5py>=3.10.0`, `fsspec`, `aiohttp`, `anndata>=0.10.0`.
+- **Fallback / Quantization:** HF `model.generate()` (`padding_side="left"`, cross-prompt `prompt_batch_size=4` on L4 with auto `4 -> 2 -> 1` OOM fallback) + `bitsandbytes>=0.45.0` (4-bit `nf4`, `bfloat16` storage with `float32` compute on T4 SM `< 8.0` and `bfloat16` on L4+) and `torchao>=0.15.0` (`Int8WeightOnlyConfig` in `bfloat16`, avoiding `LLM.int8()` FP16 overflow).
+- **Bioinformatics & Eval:** `scipy`, `pandas`, `scikit-learn`, **`rdkit>=2024.3.1` (strictly required — `canonicalize_smiles()` and `require_rdkit()` fail loudly if missing, zero silent Kekulized fallback)**, `gseapy>=1.1.0` (with `GSEAPrerankCache` one-time Enrichr library resolution + exact-content NES caching), `pydeseq2>=0.4.12`, `xlrd>=2.0.1`, `openpyxl>=3.1.0`, `h5py>=3.10.0`, `fsspec`, `aiohttp`, `anndata>=0.10.0`.
 
 ### 1.3 Prompt Construction & Sampling Contract
 
@@ -107,7 +107,7 @@ Detailed per-accession live FTP/header audits live in [`tier2-geo-audit.md`](./t
 | **Tier 3A** *(Unseen clinical Whole TME)* | **`GSE207422`** (Hu et al., *Genome Medicine* 2023, PMID `36869384`) | BD Rhapsody: 7 LUSC scRNA (46,922 cells: 1 pre-Tx `P01`, 6 post-Tx `P03/07/09/10/13/14`; 36 scRNA contrasts) + 12 pre-Tx LUSC bulk refs (reference-only, skipped in GPU inference & Phase C scoring) | **CONFIRMED UNSEEN** |
 | **Tier 3B** *(Unseen clinical Immune TME + 10x Naive Baseline)* | **`GSE243013`** (Liu et al., *Cell* 2025, PMID `40147443`) + **`GSE154826`** (Leader, Grout, Merad et al., *Cancer Cell* 2021, PMID `34767762`) | `GSE243013`: **151 clean anti-PD-1 + chemo LUSC** (742,762 CD45+ cells) + **7 chemo-only comparator** (33,455 cells) = 455 contrasts across `t_nk`, `b_plasma`, `myeloid`; paired with **`GSE154826`** (5 untreated 10x 3' V2 LUSC patients, 35,679 core immune cells; balanced 6-batch mode = 238 MiB). Target-sum normalized to $S=1{,}543$, `log1p`. | **CONFIRMED UNSEEN** (`GSE243013` Jan 2025 post-cutoff; `GSE154826` **not in TISCH2**; disclose LuCA Extended presence) |
 | **Tier 3C** *(T-cell leakage control)* | **`GSE176021`** (Caushi et al., *Nature* 2021, PMID `34290408`) | FACS-sorted CD3+ T cells (10x 5'): **4 paired LUSC patients** (21 tumor+normal GSMs, 138,759 cells; 4 `t_nk` contrasts; 2 Adenosquamous & 10 LUAD excluded) | **CONFIRMED IN TRAINING SET** (`NSCLC_GSE176021_aPD1`); strictly isolated for T-cell-stratified $\Delta_{\text{leak}}$ |
-| **Tier 4** *(Planned ablations)* | Stratified subset of Tier 1 (`SW 900`, 20 drugs) + Tier 2 + Tier 3 (`GSE207422`) | Precision (`bf16`/`int8`/`nf4`), `max_new_tokens ∈ {512,1024,2048,8192}` (±550 clamp), `top_k ∈ {500,1000,2000}`, $M \in \{1,3,5,10\}$, prior modes | Reuses cached Tiers 1–3 bundles (**0 GB** new downloads) |
+| **Tier 4** *(Efficiency & sensitivity ablations)* | Stratified compact 30-prompt subset (`10/10/10` across Tiers 1–3, incl. all 4 `GSE176021` controls) + full Tiers 1–3 post-hoc (`100 / 31 / 495`) | Precision (`bf16` / TorchAO `int8` / `nf4` with exact $\binom{M_{\text{bf16}}}{M_q}$ matched-$M$ `bf16` ref), `max_new_tokens ∈ {550,1024,2048,4096,8192}` ($\pm 550$ clamp + matched-subset `live_550`), `top_k ∈ {250,500,1000}`, $M \in \{1,3,5\}$, prior modes (`unconditioned` vs `mean_global`) | Reuses cached Tiers 1–3 bundles (**0 GB** new downloads); strict `rdkit>=2024.3.1` canonical SMILES & `prompt_sha256` content-addressed resume |
 
 ### 2.2 Explicit Exclusions (Logged in `configs/datasets.yaml`)
 
@@ -151,11 +151,11 @@ Paper #3 is strictly a **computational benchmark, leakage audit, and open decode
 ### 4.1 Runtime & Storage Split (Google Colab AI Pro+)
 
 - **Colab L4 (24 GB VRAM, ~53 GB High-RAM):** Full `bf16` `vLLM` Stage 1 generation (`enable_prefix_caching=True`, `enforce_eager=True`, `VLLM_ENABLE_V1_MULTIPROCESSING=0`).
-- **Colab T4 (15–16 GB VRAM):** Planned Tier 4 4-bit NF4 `bitsandbytes` quantization audit.
-- **Colab CPU High-RAM (`0 GPU CUs`):** All data prep, line-streamed `GSE243013` transposed MTX filtering, DESeq2/moderated-t DE, baselines B1–B5, nested LOSO/LOCO `ExpressionDecoder` CV, GSEA, bootstrap stats, and Tier 3 Phase C multi-decoder evaluation.
+- **Colab T4 (15–16 GB VRAM):** Fast `< 2 min` Tier 4 hardware fit & throughput probe (`nf4` `11.21 GB` / `3.74 tok/s`, TorchAO `int8` `12.81 GB` / `3.38 tok/s`, pinned `device_map={"": 0}`, `0` OOM).
+- **Colab CPU High-RAM (`0 GPU CUs`):** All data prep, line-streamed `GSE243013` transposed MTX filtering, DESeq2/moderated-t DE, baselines B1–B5, nested LOSO/LOCO `ExpressionDecoder` CV, GSEA, bootstrap stats, Tier 3 Phase C multi-decoder evaluation, and Tier 4 post-hoc & Gate 6 aggregation.
 - **Storage & Secret Hygiene:** Persist processed bundles, trained decoders, and atomic JSONL checkpoints under `/content/drive/MyDrive/cellgemma-lusc-bench/`. Keep `HF_HOME=/content/hf_cache` on ephemeral local SSD (`0 GB` Drive for the 15.6 GB weights). Supply `GITHUB_TOKEN` / `HF_TOKEN` via ephemeral `/content/.env` (`colab upload`) or Colab Secrets (`userdata`) — never commit `.env` or copy tokens to Drive.
 
-### 4.2 Repository Layout (Synced to `d14557e7`)
+### 4.2 Repository Layout
 
 ```text
 cellgemma-lusc-bench/
@@ -175,11 +175,11 @@ cellgemma-lusc-bench/
 │   ├── colab_env.py                             # .env + Colab userdata secrets & Drive mount guard
 │   ├── data/                                    # tahoe_sw900, gene_harmonizer, geo_lusc, l1000_hcc15, tier3_{common,clinical,gse207422_gse176021,gse243013_gse154826}
 │   ├── features/perturbations.py                # RDKit Morgan ECFP4 fingerprints & UniProt/ESM-2 embeddings
-│   ├── prompts/                                 # builder (incl. normalize_prior_mode), tier2_prompts, tier3_prompts (outcome-blind + SHA-256)
-│   ├── inference/                               # parser, hf_runner, vllm_runner (L4 cutlass guard, no-double-BOS wrap)
+│   ├── prompts/                                 # builder (strict RDKit canonical SMILES, normalize_prior_mode), tier2_prompts, tier3_prompts (outcome-blind + SHA-256)
+│   ├── inference/                               # parser, hf_runner, hf_quant_runner (batched nf4/TorchAO int8 + SHA-256 resume), vllm_runner (L4 cutlass guard, SHA-256 resume)
 │   ├── decoder/                                 # expression_decoder (2,619 params), pretrained_sweep, lusc_bulk_decoder
 │   ├── baselines/                               # cv_splits, mean_shift, residual_mlp, rhaister, lincs_cmap
-│   └── evaluation/                              # metrics, benchmark_eval (GSEAPrerankCache), tier3_clinical_eval
+│   └── evaluation/                              # metrics, benchmark_eval (GSEAPrerankCache), tier3_clinical_eval, tier4_ablations (matched-M bf16 & strict Gate 6)
 ├── scripts/
 │   ├── run_tier1_smoke.py                       # Tier 1 SW 900 Gate 1 smoke test (L4)
 │   ├── run_tier1_sw900.py                       # Tier 1 SW 900 100-drug prep (CPU) + inference (L4)
@@ -188,15 +188,17 @@ cellgemma-lusc-bench/
 │   ├── run_tier2_baselines.py                   # Tier 2 6-decoder sweep, B1–B5 baselines & stats (CPU)
 │   ├── run_tier2_lusc_bulk_decoder.py           # Tier 2 nested LOSO/LOCO LUSC bulk decoder calibration (CPU)
 │   ├── prepare_tier3_clinical.py                # Tier 3 Phase A prep, --rebuild-prompts-only & Gate 5 QC (CPU)
-│   └── run_tier3_clinical.py                    # Tier 3 Phase B vLLM inference (L4) & Phase C multi-decoder eval (CPU)
+│   ├── run_tier3_clinical.py                    # Tier 3 Phase B vLLM inference (L4) & Phase C multi-decoder eval (CPU)
+│   └── run_tier4_ablations.py                   # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
 ├── notebooks/
 │   ├── 01_tier1_smoke_sw900.ipynb               # Tier 1 smoke test & Gate 1
 │   ├── 02_tier1_sw900_100drugs.ipynb            # Tier 1 100-drug prep & inference
 │   ├── 03_tier2_geo_lusc_prep.ipynb             # Tier 2 GEO + HCC15 L1000 prep & Gate 2 QC
 │   ├── 04_tier2_inference_and_baselines.ipynb   # Tier 2 inference, 6-decoder sweep & B1–B5 baselines
 │   ├── 05_tier2_lusc_bulk_decoder.ipynb         # Tier 2 bulk ExpressionDecoder nested LOSO/LOCO CV & Gate 4
-│   └── 06_tier3_clinical_lusc.ipynb             # Tier 3 clinical prep, A2 prompt rebuild, L4 inference & CPU eval
-└── tests/                                       # 140 offline CPU pytest unit tests (incl. AST/F821, dead-slot & cold-start import checks)
+│   ├── 06_tier3_clinical_lusc.ipynb             # Tier 3 clinical prep, A2 prompt rebuild, L4 inference & CPU eval
+│   └── 07_tier4_ablations.ipynb                 # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
+└── tests/                                       # 154 offline CPU pytest unit tests (incl. AST/F821, RDKit SMILES, SHA-256 resume & dead-slot checks)
 ```
 
 ---
@@ -212,7 +214,7 @@ cellgemma-lusc-bench/
 | **Gate 3** | **Tier 2 Baselines & Sweep** | All 6 pretrained decoders + B1–B5 evaluated leakage-free under LOSO & LOCO; non-degenerate `B5_lincs_cmap`; atomic Drive CSVs & paired stats. | **DONE** (`n = 31` unseen primary) |
 | **Gate 4** | **Tier 2 Bulk Calibration** | Strict nested LOSO/LOCO LUSC bulk `ExpressionDecoder` improves calibration criteria over best naive pretrained decoder without degrading Pearson $\Delta$; zero leakage assertions pass; full-Tier-2 safetensors exported. | **PASS** (`0.1588` LOSO / `0.1586` LOCO vs `0.1051` best naive) |
 | **Gate 5** | **Tier 3 Clinical & $\Delta_{\text{leak}}$** | Phase A: exact `1543.00` normalization error `< 1e-2`, `GSE154826` non-TISCH2 baseline, `GSE176021` `t_nk` leakage arm present. Phase B/C: outcome-blind SHA-256 deduplicated L4 inference + 6-decoder CPU eval (`tisch`, `tisch_mean_global`, `tisch_prior_only`, `tahoe_mean_global`, `tahoe_prior_only`, `lusc_bulk`), dead-slot guard, T-cell-stratified $\Delta_{\text{leak}}$ 95% CI, and unpaired-donor/zero-variance responder AUROC guards. | **PASS** (`2,970` rows, `0` NaNs; `tisch` $\Delta_{\text{leak}} = +0.3268$ vs `tisch_prior_only` $+0.0332$) |
-| **Gate 6** | **Tier 4 Ablations & Release** | Quantization (`bf16`/`int8`/`nf4` on T4), truncation ($\pm 550$ clamp), top-$K$, repeat, and prior ablations complete; deterministic figure/table regeneration; GitHub + Hugging Face `cellgemma-lusc-decoders` + Zenodo archive ready for preprint/submission. | **Planned** |
+| **Gate 6** | **Tier 4 Ablations & Release** | Full `9/9` quantization rows (`bf16`/TorchAO `int8`/`nf4` × Tiers 1–3, `10/10/10` canonical-SMILES prompts, exact matched-$M$ `bf16`), T4 16 GB fit probe, truncation (`550..8192` $\pm 550$ clamp + matched-subset `live_550`), top-$K$ (`250, 500, 1000`), repeat $M$, and prior ablations complete; deterministic figure/table regeneration; GitHub + Hugging Face `cellgemma-lusc-decoders` + Zenodo archive ready for preprint/submission. | **In Progress** *(Phase A & T4 probe PASS; re-running 14 canonical-SMILES chemical prompts)* |
 
 ### Planned Main Figures (5) & Tables (3)
 

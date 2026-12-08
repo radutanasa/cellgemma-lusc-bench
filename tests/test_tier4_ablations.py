@@ -834,3 +834,161 @@ def test_run_tier4_ablations_cli_zero_leakage_tier2_t4_oom_and_l4_fallback(
     t2_pm = pm_df[pm_df["tier"] == "tier2"]
     assert set(t2_pm["prior_mode"]) == {"unconditioned", "mean_global"}
     assert set(t2_pm["decoder_name"]) == {"tahoe"}  # apples-to-apples zero-leakage decoder!
+
+    # Verify manifest recorded RDKit canonicalization metadata and live_550 has matched-subset bf16 columns
+    man_saved = pd.read_json(out_dir / "tier4_probe_manifest.json", typ="series")
+    assert man_saved["smiles_canonicalized"] is True and bool(man_saved["rdkit_version"])
+    tr_df = pd.read_csv(out_dir / "tier4_truncation_ablation.csv")
+    live_rows = tr_df[tr_df["source"] == "live_550"]
+    assert len(live_rows) == 6
+    assert live_rows["bf16_matched_subset_8192_pearson"].notna().all()
+    assert live_rows["delta_vs_matched_subset_8192"].notna().all()
+
+
+def test_sha256_content_addressed_resume_invalidates_stale_and_reuses_exact_hits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """Verify prompt_sha256 resume reuses unchanged prompts (0s GPU) and regenerates stale prompts cleanly."""
+    mod = _load_script("run_tier4_ablations.py")
+    tok = _MockTokenizer()
+
+    # 1. Direct HFQuantCellGemmaRunner content-hash check (same prompt_id, changed prompt_sha256 -> regenerate!)
+    ckpt_direct = tmp_path / "direct_hf.jsonl"
+    st_d = JsonlCheckpointStore(ckpt_direct)
+    st_d.append({
+        "prompt_id": "p_chem",
+        "prompt_sha256": "old_kekulized_hash",
+        "generations": ["+G0"],
+        "generated_tokens": [1],
+        "is_truncated": [False],
+    })
+    st_d.append({
+        "prompt_id": "p_t3",
+        "prompt_sha256": "exact_t3_hash",
+        "generations": ["+G1 -G2"],
+        "generated_tokens": [2],
+        "is_truncated": [False],
+    })
+    model_d = _MockModel()
+    runner = HFQuantCellGemmaRunner(
+        HFQuantConfig(precision="nf4", num_repeats=2, batch_size=2, prompt_batch_size=1),
+        model=model_d,
+        tokenizer=tok,
+    )
+    out_d = runner.run(
+        [
+            {"prompt_id": "p_chem", "prompt_sha256": "new_canonical_hash", "prompt": "Source: G0\nTarget: "},
+            {"prompt_id": "p_t3", "prompt_sha256": "exact_t3_hash", "prompt": "Source: G1\nTarget: "},
+        ],
+        ckpt_direct,
+    )
+    assert model_d.generate_calls == 1  # ONLY p_chem ran; p_t3 was an exact sha256 cache hit!
+    assert out_d["p_chem"]["prompt_sha256"] == "new_canonical_hash"
+    assert out_d["p_t3"]["generations"] == ["+G1 -G2"]
+
+    # 2. _dedup_and_fanout_run strictly excludes stale Kekulized hashes from fanned-out JSONL
+    uniq_p = tmp_path / "quant_nf4_unique_generations.jsonl"
+    out_p = tmp_path / "quant_nf4_generations.jsonl"
+    p_unchanged = "Tier 3 clinical prompt (unchanged)"
+    h_unchanged = mod._sha256_text(p_unchanged)
+    p_old = "Drug SMILES: C1=CC=CC=C1"
+    h_old = mod._sha256_text(p_old)
+    p_new = "Drug SMILES: c1ccccc1"
+    h_new = mod._sha256_text(p_new)
+
+    st_u = JsonlCheckpointStore(uniq_p)
+    st_u.append({"prompt_id": f"dedup_{h_unchanged[:16]}", "generations": ["+G1 -G2"], "is_truncated": [False], "metadata": {"prompt_sha256": h_unchanged, "item_id": "t3_item"}})
+    st_u.append({"prompt_id": f"dedup_{h_old[:16]}", "generations": ["+STALE"], "is_truncated": [False], "metadata": {"prompt_sha256": h_old, "item_id": "t1_item"}})
+
+    ran_hashes: list[str] = []
+
+    def _fake_run(pending_items, u_path):
+        st = JsonlCheckpointStore(u_path)
+        for it in pending_items:
+            ran_hashes.append(it["prompt_sha256"])
+            st.append({"prompt_id": it["prompt_id"], "prompt_sha256": it["prompt_sha256"], "generations": ["+CANON"], "is_truncated": [False], "metadata": {"prompt_sha256": it["prompt_sha256"]}})
+        return st.load_by_prompt_id(), None
+
+    fanned, _ = mod._dedup_and_fanout_run(
+        [
+            {"prompt_id": "t3_item", "item_id": "t3_item", "prompt": p_unchanged, "prompt_sha256": h_unchanged},
+            {"prompt_id": "t1_item", "item_id": "t1_item", "prompt": p_new, "prompt_sha256": h_new},
+        ],
+        run_unique_fn=_fake_run,
+        out_jsonl=out_p,
+        unique_jsonl=uniq_p,
+        resume=True,
+    )
+    logs = capsys.readouterr().out
+    assert "cache_hits=1 (sha256 match) | stale_invalidated=1 | to_run=1" in logs
+    assert ran_hashes == [h_new]
+    assert len(fanned) == 2
+    by_pid = {r["prompt_id"]: r for r in fanned}
+    assert by_pid["t3_item"]["generations"] == ["+G1 -G2"]
+    assert by_pid["t1_item"]["generations"] == ["+CANON"]
+    assert all(r["generations"] != ["+STALE"] for r in JsonlCheckpointStore(out_p).iter_records())
+
+
+def test_strict_gate6_quantization_coverage_and_live550_matched_subset_math():
+    """Verify Gate 6 fails on partial (<10/10/10) coverage, passes at 9/9 x 10, and live_550 matches n=10 bf16."""
+    manifest = {
+        "counts": {"tier1": 25, "tier2": 31, "tier3": 28, "quant_total": 30},
+        "quant_subset": {"counts": {"tier1": 10, "tier2": 10, "tier3": 10, "total": 30}},
+    }
+    rep = [{"tier": "tier1", "m_requested": 1}]
+    tr = [{"tier": "tier1", "budget_tokens": 550, "source": "live_550"}, {"tier": "tier1", "budget_tokens": 8192, "source": "posthoc_prefix"}]
+    tk = [{"tier": "tier1", "top_k": 250}, {"tier": "tier1", "top_k": 1000}]
+    pm = [{"tier": "tier2", "prior_mode": "unconditioned"}, {"tier": "tier2", "prior_mode": "mean_global"}]
+
+    # Partial coverage (tier2 nf4 has n_items=3 < 10) MUST fail Gate 6 even when all 3 precisions exist!
+    q_partial = [
+        {"tier": t, "precision": p, "n_items": 3 if (p == "nf4" and t == "tier2") else 10}
+        for p in ("bf16", "int8", "nf4")
+        for t in ("tier1", "tier2", "tier3")
+    ]
+    g6_fail = evaluate_gate6_summary(
+        repeat_m_rows=rep, truncation_rows=tr, quantization_rows=q_partial,
+        topk_rows=tk, prior_mode_rows=pm, probe_manifest=manifest, required_quant_precisions=("nf4", "int8"),
+    )
+    assert g6_fail["checks"]["quantization_complete"] is False
+    assert g6_fail["passed"] is False
+
+    # Full 9/9 x 10/10/10 coverage passes cleanly
+    q_full = [
+        {"tier": t, "precision": p, "n_items": 10}
+        for p in ("bf16", "int8", "nf4")
+        for t in ("tier1", "tier2", "tier3")
+    ]
+    g6_pass = evaluate_gate6_summary(
+        repeat_m_rows=rep, truncation_rows=tr, quantization_rows=q_full,
+        topk_rows=tk, prior_mode_rows=pm, probe_manifest=manifest, required_quant_precisions=("nf4", "int8"),
+    )
+    assert g6_pass["checks"]["quantization_complete"] is True
+    assert g6_pass["passed"] is True
+    assert g6_pass["coverage"]["quantization_row_coverage"]["int8"] == {"tier1": 10, "tier2": 10, "tier3": 10}
+
+    # Matched-subset live_550 comparison math: compare n=2 live_550 against n=2 bf16 (NOT full n=4 posthoc!)
+    genes = [f"G{i}" for i in range(12)]
+    dec = _make_trained_decoder(9)
+    ctrl = np.full((2, 12), 1.0, dtype=np.float32)
+    true_d = np.array([[1, 1, 1, 0, 0, 0, 0, 0, 0, -1, -1, -1], [0.8, 0.7, 0.5, 0, 0, 0, 0, 0, 0, -0.5, -0.7, -0.8]], dtype=np.float32)
+    ds_bf16 = TierEvalDataset(
+        tier_name="tier1", item_ids=["d0", "d1"], genes=genes, ctrl_expr=ctrl, base_expr=ctrl, true_deltas=true_d,
+        generations_by_id={"d0": ["+G0 +G1 +G2 -G9 -G10 -G11"], "d1": ["+G0 +G1 -G10 -G11"]},
+        is_truncated_by_id={"d0": [False], "d1": [False]},
+        decoder=dec, prior_mode="mean_global", task_one_hot=task_one_hot("mean_global"), decoder_name="tahoe",
+    )
+    ds_live = TierEvalDataset(
+        tier_name="tier1", item_ids=["d0", "d1"], genes=genes, ctrl_expr=ctrl, base_expr=ctrl, true_deltas=true_d,
+        generations_by_id={"d0": ["+G0 -G11"], "d1": ["+G0 -G11"]},
+        is_truncated_by_id={"d0": [True], "d1": [True]},
+        decoder=dec, prior_mode="mean_global", task_one_hot=task_one_hot("mean_global"), decoder_name="tahoe",
+    )
+    posthoc_full = [{"tier": "tier1", "budget_tokens": 8192, "apply_truncation_clamp": False, "mean_parsed_genes": 500.0, "pearson_delta_mean": 0.25, "top50_dir_match_mean": 0.8, "mse_delta_mean": 0.01}]
+    live_rows = evaluate_live_truncation_verification([ds_live], posthoc_full, matched_subset_bf16_datasets=[ds_bf16])
+    r0 = live_rows[0]
+    expected_bf16_sub = evaluate_quantization_ablation({"bf16": [ds_bf16]})[0]["pearson_delta_mean"]
+    assert r0["bf16_matched_subset_8192_pearson"] == pytest.approx(expected_bf16_sub, abs=1e-7)
+    assert r0["delta_vs_matched_subset_8192"] == pytest.approx(r0["pearson_delta_mean"] - expected_bf16_sub, abs=1e-7)
+    assert r0["delta_pearson_vs_8192"] == pytest.approx(r0["pearson_delta_mean"] - 0.25, abs=1e-7)
+

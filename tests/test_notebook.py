@@ -633,6 +633,7 @@ def test_tier4_notebook_valid_nbformat_quad_phase_guardrails_and_cli_parity():
     for c_idx in (4, 6, 8, 10):
         flags = _extract_cli_flags_from_code(code_cells[c_idx])
         assert flags and flags.issubset(t4_opts), f"Unexpected flags in Cell {c_idx}: {flags - t4_opts}"
+        assert "rdkit>=2024.3.1" in code_cells[c_idx], f"Missing rdkit>=2024.3.1 in Notebook 07 Cell {c_idx}"
     assert "--quant-prompt-batch-size" in _extract_cli_flags_from_code(code_cells[8])
 
     cell0_cmds = re.findall(r'colab exec[^\n]*-c "([^"]+)"', cell_sources[0])

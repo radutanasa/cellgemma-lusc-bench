@@ -19,6 +19,7 @@ from cellgemma_lusc.decoder.expression_decoder import (
 )
 from cellgemma_lusc.evaluation.metrics import directional_match, pearson_delta
 from cellgemma_lusc.inference.parser import DEFAULT_SPACE_CLAMP_FLOOR, parse_residual_genes
+from cellgemma_lusc.prompts.builder import canonicalize_smiles, require_rdkit
 from cellgemma_lusc.prompts.tier2_prompts import (
     BONUS_STRATA,
     EXPLORATORY_STRATA,
@@ -145,9 +146,12 @@ def build_tier4_probe_manifest(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Build deterministic stratified Tier 4 probe manifests across cached Tiers 1-3 bundles."""
+    rdkit_ver = require_rdkit()
     manifest: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "seed": int(seed),
+        "smiles_canonicalized": True,
+        "rdkit_version": rdkit_ver,
         "tier1": [],
         "tier2": [],
         "tier3": [],
@@ -171,7 +175,7 @@ def build_tier4_probe_manifest(
                 "drug_idx": int(i),
                 "drug_name": str(tier1_bundle.drug_names[i]),
                 "plate": str(tier1_bundle.plates[i]),
-                "smiles": str(tier1_bundle.smiles[i]),
+                "smiles": canonicalize_smiles(str(tier1_bundle.smiles[i])),
                 "concentration_um": float(tier1_bundle.concentrations_um[i]),
                 "split_half_r": float(sh[i]),
             }
@@ -689,15 +693,26 @@ def evaluate_live_truncation_verification(
     datasets_live_550: Sequence[TierEvalDataset],
     posthoc_rows: Sequence[Mapping[str, Any]],
     *,
+    matched_subset_bf16_datasets: Sequence[TierEvalDataset] | None = None,
     clamp_modes: Sequence[bool] = (False, True),
     clamp_floor: int = DEFAULT_SPACE_CLAMP_FLOOR,
     device: str = "cpu",
 ) -> list[dict[str, Any]]:
-    """Evaluate live `max_new_tokens=550` generations and append deltas vs cached `8192` reference."""
+    """Evaluate live `max_new_tokens=550` generations against both full-tier and matched-subset `8192` refs."""
     ref_by_tier: dict[str, Mapping[str, Any]] = {}
     for r in posthoc_rows:
         if int(r.get("budget_tokens", 0)) == 8192 and not bool(r.get("apply_truncation_clamp", False)):
             ref_by_tier[str(r["tier"])] = r
+
+    matched_bf16_by_tier: dict[str, tuple[TierEvalDataset, dict[str, np.ndarray]]] = {}
+    for b_ds in matched_subset_bf16_datasets or ():
+        if not b_ds.item_ids:
+            continue
+        b_reps, _, _, _ = _decode_dataset_repeats(b_ds, device=device)
+        matched_bf16_by_tier[b_ds.tier_name] = (
+            b_ds,
+            {iid: reps for iid, reps in zip(b_ds.item_ids, b_reps)},
+        )
 
     out: list[dict[str, Any]] = []
     for ds in datasets_live_550:
@@ -708,6 +723,24 @@ def evaluate_live_truncation_verification(
         ref_r = float(ref["pearson_delta_mean"]) if ref else float("nan")
         ref_dir = float(ref["top50_dir_match_mean"]) if ref else float("nan")
         ref_mse = float(ref["mse_delta_mean"]) if ref else float("nan")
+
+        matched_subset_r = float("nan")
+        if ds.tier_name in matched_bf16_by_tier:
+            b_ds, b_reps_map = matched_bf16_by_tier[ds.tier_name]
+            id_to_idx = {iid: i for i, iid in enumerate(b_ds.item_ids)}
+            aligned = [id_to_idx[iid] for iid in ds.item_ids if iid in id_to_idx and iid in b_reps_map]
+            if aligned:
+                b_pred = np.stack(
+                    [np.mean(b_reps_map[b_ds.item_ids[i]], axis=0) for i in aligned], axis=0
+                ).astype(np.float32)
+                b_true = b_ds.true_deltas[aligned]
+                b_comps = [b_ds.compartments[i] for i in aligned] if b_ds.compartments else None
+                b_leaks = [b_ds.is_leakage_control[i] for i in aligned] if b_ds.is_leakage_control else None
+                matched_subset_r = float(
+                    _score_delta_matrix(
+                        b_pred, b_true, compartments=b_comps, is_leakage_control=b_leaks
+                    )["pearson_delta_mean"]
+                )
 
         for apply_clamp in clamp_modes:
             _, pred_mat, mean_genes, trunc_rate = _decode_dataset_repeats(
@@ -752,6 +785,12 @@ def evaluate_live_truncation_verification(
                     ),
                     "delta_mse_vs_8192": (
                         float(sc["mse_delta_mean"] - ref_mse) if np.isfinite(ref_mse) else float("nan")
+                    ),
+                    "bf16_matched_subset_8192_pearson": matched_subset_r,
+                    "delta_vs_matched_subset_8192": (
+                        float(sc["pearson_delta_mean"] - matched_subset_r)
+                        if np.isfinite(matched_subset_r)
+                        else float("nan")
                     ),
                 }
             )
@@ -1187,7 +1226,35 @@ def evaluate_gate6_summary(
 
     posthoc_repeat_ok = bool(repeat_m_rows) and any(int(r.get("m_requested", 0)) == 1 for r in repeat_m_rows)
     posthoc_trunc_ok = bool(truncation_rows) and ({550, 8192} <= set(trunc_budgets))
-    quant_ok = bool(quantization_rows) and all(p in quant_precs for p in required_quant_precisions)
+
+    # Strict quantization completeness: verify bf16 + all required precisions across all expected tiers & per-tier counts
+    required_all_precs = sorted({"bf16", *(str(p) for p in required_quant_precisions)})
+    quant_row_coverage: dict[str, dict[str, int]] = {}
+    for r in quantization_rows:
+        t_k = str(r.get("tier", ""))
+        if t_k == "all_t4_oom":
+            continue
+        p_k = str(r.get("precision", ""))
+        quant_row_coverage.setdefault(p_k, {})[t_k] = int(r.get("n_items", 0) or 0)
+
+    q_subset_counts = (
+        dict(probe_manifest.get("quant_subset", {}).get("counts", {}))
+        if isinstance(probe_manifest, Mapping) and isinstance(probe_manifest.get("quant_subset"), Mapping)
+        else {}
+    )
+    expected_per_tier: dict[str, int] = {}
+    for t_name in ("tier1", "tier2", "tier3"):
+        if int(q_subset_counts.get(t_name, 0) or 0) > 0:
+            expected_per_tier[t_name] = int(q_subset_counts[t_name])
+    if not expected_per_tier:
+        inferred_tiers = sorted({t for tiers_map in quant_row_coverage.values() for t in tiers_map})
+        expected_per_tier = {t: 1 for t in inferred_tiers} if inferred_tiers else {"tier1": 1, "tier2": 1, "tier3": 1}
+
+    quant_ok = bool(quantization_rows) and all(
+        quant_row_coverage.get(prec, {}).get(tier_k, 0) >= min_n
+        for prec in required_all_precs
+        for tier_k, min_n in expected_per_tier.items()
+    )
     sensitivity_ok = bool(topk_rows) and bool(prior_mode_rows) and len(topks) >= 2 and len(prior_modes) >= 2
 
     checks = {
@@ -1267,6 +1334,8 @@ def evaluate_gate6_summary(
             "repeat_m_tiers": repeat_tiers,
             "truncation_budgets": trunc_budgets,
             "quantization_precisions": quant_precs,
+            "quantization_row_coverage": quant_row_coverage,
+            "quantization_expected_per_tier": expected_per_tier,
             "topk_values": topks,
             "prior_modes": prior_modes,
             "probe_counts": dict((probe_manifest or {}).get("counts", {})),

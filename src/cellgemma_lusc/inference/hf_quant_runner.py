@@ -142,6 +142,23 @@ def _is_recoverable_t4_hardware_error(exc: BaseException) -> bool:
     return False
 
 
+def _record_prompt_sha256(rec: Mapping[str, Any]) -> str:
+    meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+    return str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
+
+
+def _item_is_completed(
+    item: Mapping[str, Any],
+    existing_by_id: Mapping[str, Mapping[str, Any]],
+    existing_hashes: set[str],
+) -> bool:
+    """Strict content-hash resume when `prompt_sha256` is present, else legacy `prompt_id` match."""
+    item_hash = str(item.get("prompt_sha256") or "").strip()
+    if item_hash:
+        return item_hash in existing_hashes
+    return str(item["prompt_id"]) in existing_by_id
+
+
 def _clear_cuda_cache() -> None:
     gc.collect()
     try:
@@ -461,9 +478,12 @@ class HFQuantCellGemmaRunner:
         import torch
 
         store = JsonlCheckpointStore(checkpoint_path)
-        completed = store.completed_ids()
+        existing_by_id = store.load_by_prompt_id()
+        existing_hashes = {h for r in store.iter_records() if (h := _record_prompt_sha256(r))}
         total_items = len(items)
-        pending = [item for item in items if str(item["prompt_id"]) not in completed]
+        pending = [
+            item for item in items if not _item_is_completed(item, existing_by_id, existing_hashes)
+        ]
         if not pending:
             print(
                 f"[hf-quant] All {total_items}/{total_items} prompts already completed in {Path(checkpoint_path).name}; skipping.",
@@ -666,48 +686,50 @@ class HFQuantCellGemmaRunner:
                 prompt_labels: list[str] = []
                 for p_i, item in enumerate(batch_items):
                     prompt_id = str(item["prompt_id"])
+                    item_hash = str(item.get("prompt_sha256") or "").strip()
                     metadata = {k: v for k, v in item.items() if k not in ("prompt_id", "prompt")}
                     prompt_labels.append(str(metadata.get("item_id") or prompt_id))
                     p_toks = int(sum(per_prompt_toks[p_i]))
                     amortized_wall = round(batch_wall_s / b_size, 4)
-                    store.append(
-                        {
-                            "prompt_id": prompt_id,
-                            "engine": "hf_quant",
-                            "precision": self.cfg.precision,
-                            "gpu_name": hw_info["gpu_name"],
-                            "device_sm": hw_info["compute_capability"],
-                            "model_dtype": "bfloat16",
-                            "bnb_4bit_compute_dtype": (
-                                str(resolve_nf4_compute_dtype(self.cfg.bnb_4bit_compute_dtype)).replace("torch.", "")
-                                if self.cfg.precision == "nf4"
-                                else None
-                            ),
-                            "int8_backend": self.cfg.int8_backend if self.cfg.precision == "int8" else None,
-                            "model_id": self.cfg.model_id,
-                            "temperature": self.cfg.temperature,
-                            "top_p": self.cfg.top_p,
-                            "max_new_tokens": self.cfg.max_new_tokens,
-                            "num_repeats": self.cfg.num_repeats,
-                            "batch_size_used": active_bs,
-                            "prompt_batch_size_used": b_size,
-                            "generations": per_prompt_gens[p_i],
-                            "generated_tokens": per_prompt_toks[p_i],
-                            "total_generated_tokens": p_toks,
-                            "is_truncated": per_prompt_truncs[p_i],
-                            "latencies_s": per_prompt_lats[p_i],
-                            "mean_latency_s": round(
-                                sum(per_prompt_lats[p_i]) / max(1, len(per_prompt_lats[p_i])), 4
-                            ),
-                            "wall_time_s": amortized_wall,
-                            "tokens_per_second": batch_tok_per_s,
-                            "peak_vram_allocated_gb": round(peak_alloc, 4),
-                            "peak_vram_reserved_gb": round(peak_res, 4),
-                            "fits_in_16gb_t4": bool(max(peak_alloc, peak_res) <= T4_VRAM_LIMIT_GB),
-                            "oom_on_gpu": False,
-                            "metadata": metadata,
-                        }
-                    )
+                    record: dict[str, Any] = {
+                        "prompt_id": prompt_id,
+                        "engine": "hf_quant",
+                        "precision": self.cfg.precision,
+                        "gpu_name": hw_info["gpu_name"],
+                        "device_sm": hw_info["compute_capability"],
+                        "model_dtype": "bfloat16",
+                        "bnb_4bit_compute_dtype": (
+                            str(resolve_nf4_compute_dtype(self.cfg.bnb_4bit_compute_dtype)).replace("torch.", "")
+                            if self.cfg.precision == "nf4"
+                            else None
+                        ),
+                        "int8_backend": self.cfg.int8_backend if self.cfg.precision == "int8" else None,
+                        "model_id": self.cfg.model_id,
+                        "temperature": self.cfg.temperature,
+                        "top_p": self.cfg.top_p,
+                        "max_new_tokens": self.cfg.max_new_tokens,
+                        "num_repeats": self.cfg.num_repeats,
+                        "batch_size_used": active_bs,
+                        "prompt_batch_size_used": b_size,
+                        "generations": per_prompt_gens[p_i],
+                        "generated_tokens": per_prompt_toks[p_i],
+                        "total_generated_tokens": p_toks,
+                        "is_truncated": per_prompt_truncs[p_i],
+                        "latencies_s": per_prompt_lats[p_i],
+                        "mean_latency_s": round(
+                            sum(per_prompt_lats[p_i]) / max(1, len(per_prompt_lats[p_i])), 4
+                        ),
+                        "wall_time_s": amortized_wall,
+                        "tokens_per_second": batch_tok_per_s,
+                        "peak_vram_allocated_gb": round(peak_alloc, 4),
+                        "peak_vram_reserved_gb": round(peak_res, 4),
+                        "fits_in_16gb_t4": bool(max(peak_alloc, peak_res) <= T4_VRAM_LIMIT_GB),
+                        "oom_on_gpu": False,
+                        "metadata": metadata,
+                    }
+                    if item_hash:
+                        record["prompt_sha256"] = item_hash
+                    store.append(record)
 
                 idx += b_size
                 session_done += b_size

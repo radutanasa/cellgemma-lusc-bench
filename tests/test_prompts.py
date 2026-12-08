@@ -6,11 +6,13 @@ import pytest
 from cellgemma_lusc.prompts.builder import (
     PREAMBLES,
     build_prompt,
+    canonicalize_smiles,
     format_clinical_perturbation,
     format_cytokine_perturbation,
     format_drug_combination,
     format_drug_perturbation,
     format_genetic_perturbation,
+    require_rdkit,
     tokenize_for_cellgemma,
     top_k_gene_sentence,
     wrap_gemma4_turn,
@@ -102,3 +104,36 @@ def test_gemma4_wrapper_and_no_double_bos():
     tok_bad = _DummyTokenizer(inject_double_bos=True)
     with pytest.raises(AssertionError, match="double <bos>"):
         tokenize_for_cellgemma(tok_bad, "Source: TP53\nTarget: ", return_tensors=None)
+
+
+def test_canonicalize_smiles_enforces_rdkit_and_canonicalizes_kekulized(monkeypatch: pytest.MonkeyPatch):
+    ver = require_rdkit()
+    assert isinstance(ver, str) and len(ver) > 0
+
+    # Kekulized Vorinostat & Panobinostat SMILES must canonicalize to aromatic RDKit SMILES
+    raw_vor = "C1=CC=C(C=C1)NC(=O)CCCCCCC(=O)NO"
+    can_vor = canonicalize_smiles(raw_vor)
+    assert can_vor != raw_vor
+    assert "c1ccccc1" in can_vor
+    assert canonicalize_smiles(can_vor) == can_vor  # idempotent
+
+    with pytest.raises(ValueError, match="Invalid SMILES"):
+        canonicalize_smiles("not_a_valid_smiles_###")
+
+    # Missing rdkit MUST fail loudly by default (zero silent Kekulized fallback!)
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _block_rdkit(name, *args, **kwargs):
+        if name == "rdkit" or name.startswith("rdkit."):
+            raise ImportError("simulated missing rdkit")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_rdkit)
+    with pytest.raises(RuntimeError, match="rdkit>=2024.3.1 is required"):
+        require_rdkit()
+    with pytest.raises(RuntimeError, match="rdkit>=2024.3.1 is required"):
+        canonicalize_smiles(raw_vor)
+    assert canonicalize_smiles(raw_vor, allow_fallback=True) == raw_vor
+

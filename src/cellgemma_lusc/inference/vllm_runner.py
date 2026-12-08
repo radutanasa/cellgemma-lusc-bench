@@ -326,8 +326,21 @@ class VLLMCellGemmaRunner:
         from vllm import TokensPrompt  # type: ignore[import-not-found]
 
         store = JsonlCheckpointStore(checkpoint_path)
-        completed = store.completed_ids()
-        pending = [item for item in items if str(item["prompt_id"]) not in completed]
+        existing_by_id = store.load_by_prompt_id()
+        existing_hashes: set[str] = set()
+        for rec in store.iter_records():
+            meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+            h_rec = str(rec.get("prompt_sha256") or meta.get("prompt_sha256") or "").strip()
+            if h_rec:
+                existing_hashes.add(h_rec)
+
+        def _is_done(it: dict[str, Any]) -> bool:
+            h_it = str(it.get("prompt_sha256") or "").strip()
+            if h_it:
+                return h_it in existing_hashes
+            return str(it["prompt_id"]) in existing_by_id
+
+        pending = [item for item in items if not _is_done(item)]
         if not pending:
             return store.load_by_prompt_id()
 
@@ -362,24 +375,26 @@ class VLLMCellGemmaRunner:
                         detect_truncation(n_toks, self.cfg.max_new_tokens, finish_reason=reason)
                     )
 
-                store.append(
-                    {
-                        "prompt_id": prompt_id,
-                        "engine": "vllm",
-                        "precision": self.cfg.dtype,
-                        "model_id": self.cfg.model_id,
-                        "temperature": self.cfg.temperature,
-                        "top_p": self.cfg.top_p,
-                        "max_new_tokens": self.cfg.max_new_tokens,
-                        "num_repeats": self.cfg.num_repeats,
-                        "generations": generations,
-                        "generated_tokens": gen_token_counts,
-                        "finish_reasons": finish_reasons,
-                        "is_truncated": truncated_flags,
-                        "mean_latency_s": round(amortized_s, 4),
-                        "metadata": metadata,
-                    }
-                )
+                item_hash = str(item.get("prompt_sha256") or "").strip()
+                record: dict[str, Any] = {
+                    "prompt_id": prompt_id,
+                    "engine": "vllm",
+                    "precision": self.cfg.dtype,
+                    "model_id": self.cfg.model_id,
+                    "temperature": self.cfg.temperature,
+                    "top_p": self.cfg.top_p,
+                    "max_new_tokens": self.cfg.max_new_tokens,
+                    "num_repeats": self.cfg.num_repeats,
+                    "generations": generations,
+                    "generated_tokens": gen_token_counts,
+                    "finish_reasons": finish_reasons,
+                    "is_truncated": truncated_flags,
+                    "mean_latency_s": round(amortized_s, 4),
+                    "metadata": metadata,
+                }
+                if item_hash:
+                    record["prompt_sha256"] = item_hash
+                store.append(record)
 
         return store.load_by_prompt_id()
 
