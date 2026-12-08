@@ -374,3 +374,131 @@ def test_generate_paper_figures_and_tables_cli_graceful_skip_and_zip(tmp_path: P
         names = set(zf.namelist())
         assert "figures/figure1_study_design.png" in names
         assert "tables/table1_lusc_benchmark_catalog.tex" in names
+
+
+def test_production_drive_schema_regression_duplicates_mismatch_counts_and_real_npz_keys(tmp_path: Path):
+    """Regression test matching exact Drive schemas (duplicate methods across CSVs, 35 vs 31 contrasts, real NPZ keys)."""
+    art = _make_full_synthetic_artifacts(tmp_path, include_npz=False)
+    rng = np.random.default_rng(19)
+
+    # 1. Duplicate method rows across tier2_decoder_sweep (35 contrasts) vs cal_per_contrast (31 unseen + 4 extra + NaN)
+    sweep_rows = []
+    cal_rows = []
+    for i in range(35):
+        cid = f"T2_{i:02d}"
+        is_unseen = i < 33
+        is_bonus = i == 31
+        is_exp = i == 32
+        is_q = i >= 33
+        for m, base_r in (
+            ("cellgemma_tahoe__raw_log2cpm", 0.03),
+            ("cellgemma_rpe1__replogle_depth_S12142", 0.10),
+        ):
+            sweep_rows.append(
+                {
+                    "contrast_id": cid,
+                    "method": m,
+                    "stratum": "quarantined_hcc15_l1000" if is_q else "in_vitro_chemical",
+                    "is_unseen_cell_line": is_unseen,
+                    "is_bonus": is_bonus,
+                    "is_exploratory": is_exp,
+                    "quarantined_audit_arm": is_q,
+                    "pearson_delta": float("nan") if i == 0 else base_r + rng.normal(0.0, 0.02),
+                    "calibration_slope": 0.25,
+                    "overprediction_rate": 0.09,
+                }
+            )
+            # Duplicate the same pretrained method inside cal_per_contrast (exact Drive behavior!)
+            if i < 31:
+                cal_rows.append(dict(sweep_rows[-1]))
+        if i < 31:
+            cal_rows.append(
+                {
+                    "contrast_id": cid,
+                    "method": "cellgemma_lusc_bulk_loso",
+                    "stratum": "in_vitro_chemical",
+                    "is_unseen_cell_line": True,
+                    "is_bonus": False,
+                    "is_exploratory": False,
+                    "quarantined_audit_arm": False,
+                    "pearson_delta": 0.16 + rng.normal(0.0, 0.02),
+                    "calibration_slope": 0.60,
+                    "overprediction_rate": 0.02,
+                }
+            )
+
+    # Shuffled row order to verify strict contrast_id inner-join alignment
+    rng.shuffle(sweep_rows)
+    rng.shuffle(cal_rows)
+    art.tier2_decoder_sweep = pd.DataFrame(sweep_rows)
+    art.cal_per_contrast = pd.DataFrame(cal_rows)
+
+    # Real production ablation CSV uses `method` column (NOT `ablation`) and real `ablation_*` names
+    ab_rows = []
+    for m_ab, r_ab, sl_ab in (
+        ("ablation_lusc_bulk_loso__ground_truth_ranked", 0.1243, 0.3437),
+        ("ablation_lusc_bulk_loso__no_prior", 0.1410, 0.5200),
+        ("ablation_lusc_bulk_loso__mean_pert", 0.1490, 0.5600),
+        ("ablation_global_scalar_loso", 0.1380, 0.4900),
+    ):
+        for i in range(31):
+            ab_rows.append(
+                {
+                    "contrast_id": f"T2_{i:02d}",
+                    "method": m_ab,
+                    "is_unseen_cell_line": True,
+                    "is_bonus": False,
+                    "is_exploratory": False,
+                    "quarantined_audit_arm": False,
+                    "pearson_delta": r_ab + rng.normal(0.0, 0.01),
+                    "calibration_slope": sl_ab,
+                    "overprediction_rate": 0.04,
+                }
+            )
+    art.cal_ablations_per_contrast = pd.DataFrame(ab_rows)
+
+    # Add B1_zero_delta with NaN pearson_delta_mean + ablation_* rows into stratum table (exact Drive behavior)
+    extra_strat = pd.DataFrame(
+        [
+            {"method": "B1_zero_delta", "stratum": "overall_unseen_primary", "n_contrasts": 31, "pearson_delta_mean": np.nan, "calibration_slope_mean": np.nan, "overprediction_rate_mean": np.nan},
+            {"method": "ablation_lusc_bulk_loso__ground_truth_ranked", "stratum": "overall_unseen_primary", "n_contrasts": 31, "pearson_delta_mean": 0.1243, "calibration_slope_mean": 0.3437, "overprediction_rate_mean": 0.0750},
+        ]
+    )
+    art.cal_benchmark_by_stratum = pd.concat([art.cal_benchmark_by_stratum, extra_strat], ignore_index=True)
+
+    # Must render Figure 2 fallback scatter cleanly without `ValueError: x and y must be the same size`!
+    w2_fb = render_figure_2(art, tmp_path / "out_fb", dpi=100)
+    assert w2_fb["png"].is_file() and w2_fb["pdf"].is_file()
+
+    # Now test real production NPZ schema: OOF NPZ with `true_deltas`, `pred_deltas`, `genes`, `covered_mask`,
+    # paired with tier2_lusc_contrasts.npz storing `genes` inside `metadata_json` (NO top-level `genes` key!)
+    oof_p = tmp_path / "lusc_bulk_loso_oof_predictions.npz"
+    genes = [f"G{i}" for i in range(25)]
+    obs = rng.normal(0.0, 1.0, size=(35, 25)).astype(np.float32)
+    pred = (0.55 * obs + rng.normal(0.0, 0.2, size=(35, 25))).astype(np.float32)
+    np.savez_compressed(
+        oof_p,
+        genes=np.asarray(genes, dtype=object),
+        contrast_ids=np.asarray([f"T2_{i:02d}" for i in range(35)], dtype=object),
+        covered_mask=np.array([i < 33 for i in range(35)], dtype=bool),
+        is_unseen_cell_line=np.array([i < 33 for i in range(35)], dtype=bool),
+        is_bonus=np.array([i == 31 for i in range(35)], dtype=bool),
+        is_exploratory=np.array([i == 32 for i in range(35)], dtype=bool),
+        pred_deltas=pred,
+        true_deltas=obs,
+    )
+    c_p = tmp_path / "tier2_lusc_contrasts.npz"
+    np.savez_compressed(c_p, delta_lfc=obs, metadata_json=np.array(json.dumps({"genes": genes})))
+    art.cal_loso_oof_npz = oof_p
+    art.tier2_contrasts_npz = c_p
+
+    w2_hm = render_figure_2(art, tmp_path / "out_hm", dpi=100)
+    assert w2_hm["png"].is_file() and w2_hm["svg"].is_file()
+
+    # Must render Figure 3 and Table 2 cleanly on real Drive column/method schemas
+    w3 = render_figure_3(art, tmp_path / "out_f3", dpi=100)
+    assert w3["png"].is_file() and w3["pdf"].is_file()
+    t2_df = build_table_2_performance(art)
+    assert not t2_df.empty
+    assert "B1_zero_delta" not in set(t2_df["Method / Decoder"])  # NaN pearson cleanly skipped
+

@@ -62,25 +62,51 @@ def _short_method_label(name: str) -> str:
         "cellgemma_lusc_bulk_loco": "CellGemma + LUSC Bulk (LOCO)",
         "B2_mean_shift_loso": "B2 Mean-Shift (LOSO)",
         "B2_mean_shift_loco": "B2 Mean-Shift (LOCO)",
+        "B2_mean_shift_pretrained_tahoe": "B2 Mean-Shift (Tahoe)",
         "B4_rhaister_loco": "B4 Rhaister (LOCO)",
         "B4_rhaister_loso": "B4 Rhaister (LOSO)",
         "B3_residual_mlp_loso": "B3 Residual MLP (LOSO)",
         "B3_residual_mlp_loco": "B3 Residual MLP (LOCO)",
         "B5_lincs_cmap": "B5 LINCS CMap",
         "B1_zero_delta": "B1 Zero-Delta",
-        "cellgemma_rpe1__replogle_depth_S12142": "CellGemma + RPE1 (naive)",
-        "cellgemma_tahoe__raw_log2cpm": "CellGemma + Tahoe (naive)",
+        "cellgemma_rpe1__replogle_depth_S12142": "CellGemma + RPE1 (S=12142)",
+        "cellgemma_rpe1__raw_log2cpm": "CellGemma + RPE1 (raw)",
+        "cellgemma_tahoe__raw_log2cpm": "CellGemma + Tahoe (raw)",
         "cellgemma_tahoe__tahoe_depth_S1543": "CellGemma + Tahoe (S=1543)",
-        "cellgemma_l1000__raw_log2cpm": "CellGemma + L1000 (naive)",
-        "cellgemma_k562__replogle_depth_S12142": "CellGemma + K562 (naive)",
-        "cellgemma_norman__replogle_depth_S12142": "CellGemma + Norman (naive)",
-        "cellgemma_tisch__tahoe_depth_S1543": "CellGemma + TISCH (naive)",
+        "cellgemma_l1000__raw_log2cpm": "CellGemma + L1000 (raw)",
+        "cellgemma_k562__replogle_depth_S12142": "CellGemma + K562 (S=12142)",
+        "cellgemma_norman__replogle_depth_S12142": "CellGemma + Norman (S=12142)",
+        "cellgemma_tisch__tahoe_depth_S1543": "CellGemma + TISCH (S=1543)",
+        "ablation_lusc_bulk_loso__ground_truth_ranked": "GT-Ranked Exposure Ablation",
+        "ablation_lusc_bulk_loso__no_prior": "LUSC Bulk (no_prior)",
+        "ablation_lusc_bulk_loso__mean_pert": "LUSC Bulk (mean_pert)",
+        "ablation_lusc_bulk_loso__tahoe_depth_S1543": "LUSC Bulk (S=1543 view)",
+        "ablation_lusc_bulk_loso__replogle_depth_S12142": "LUSC Bulk (S=12142 view)",
+        "ablation_global_scalar_loso": "Post-Hoc Global Affine",
+        "ablation_per_gene_ridge_loso": "Post-Hoc Per-Gene Ridge",
+        "ablation_pretrained_residual_loso": "Post-Hoc Pretrained Residual",
         "ground_truth_ranked": "GT-Ranked Exposure Ablation",
         "cellgemma_generated": "Stage 1 Generated (LOSO)",
     }
     if name in mapping:
         return mapping[name]
-    return name.replace("cellgemma_", "CG ").replace("__", " | ").replace("_", " ")
+    return name.replace("ablation_", "Abl: ").replace("cellgemma_", "CG ").replace("__", " | ").replace("_", " ")
+
+
+def _filter_unseen_primary(df: pd.DataFrame) -> pd.DataFrame:
+    """Filter per-contrast DataFrame to non-quarantined unseen primary contrasts when metadata columns exist."""
+    out = df.copy()
+    if "quarantined_audit_arm" in out.columns:
+        out = out[~out["quarantined_audit_arm"].fillna(False).astype(bool)]
+    if "stratum" in out.columns:
+        out = out[out["stratum"].astype(str) != "quarantined_hcc15_l1000"]
+    if "is_unseen_cell_line" in out.columns:
+        out = out[out["is_unseen_cell_line"].fillna(True).astype(bool)]
+    if "is_exploratory" in out.columns:
+        out = out[~out["is_exploratory"].fillna(False).astype(bool)]
+    if "is_bonus" in out.columns:
+        out = out[~out["is_bonus"].fillna(False).astype(bool)]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -350,9 +376,12 @@ def render_figure_2(
 
     strat_frames = [df for df in (artifacts.tier2_benchmark_by_stratum, artifacts.cal_benchmark_by_stratum) if df is not None]
     strat_all = pd.concat(strat_frames, ignore_index=True).drop_duplicates(subset=["method", "stratum"], keep="last")
-    prim = strat_all[strat_all["stratum"] == "overall_unseen_primary"].copy()
+    prim_all = strat_all[strat_all["stratum"] == "overall_unseen_primary"].copy()
+    if prim_all.empty:
+        prim_all = strat_all[strat_all["stratum"] == "overall_unseen_all"].copy()
+    prim = prim_all[~prim_all["method"].astype(str).str.startswith("ablation_")].copy()
     if prim.empty:
-        prim = strat_all[strat_all["stratum"] == "overall_unseen_all"].copy()
+        prim = prim_all.copy()
     prim["pearson_delta_mean"] = pd.to_numeric(prim["pearson_delta_mean"], errors="coerce")
     prim = prim.dropna(subset=["pearson_delta_mean"]).sort_values("pearson_delta_mean", ascending=True).tail(10)
 
@@ -418,70 +447,127 @@ def render_figure_2(
     ax_c.legend(loc="upper right", fontsize=6.6, ncol=1)
     style_axis(ax_c, grid_axis="y")
 
-    # --- Panel D: Representative DEG Heatmap (if .npz present) OR Paired Per-Contrast Scatter ---
+    # --- Panel D: Representative DEG Heatmap (from OOF .npz or contrasts .npz) OR Paired Per-Contrast Scatter ---
     ax_d = fig.add_subplot(gs[1, 1])
     add_panel_label(ax_d, "D", x=-0.14, y=1.06)
 
     rendered_heatmap = False
-    if artifacts.tier2_contrasts_npz is not None and artifacts.cal_loso_oof_npz is not None:
+    oof_path = artifacts.cal_loso_oof_npz or artifacts.cal_loco_oof_npz
+    if oof_path is not None and Path(oof_path).is_file():
         try:
-            c_npz = np.load(artifacts.tier2_contrasts_npz, allow_pickle=True)
-            oof_npz = np.load(artifacts.cal_loso_oof_npz, allow_pickle=True)
-            if "delta_lfc" in c_npz and "pred_deltas" in oof_npz and "genes" in c_npz:
-                obs_mat = np.asarray(c_npz["delta_lfc"], dtype=np.float32)
-                pred_mat = np.asarray(oof_npz["pred_deltas"], dtype=np.float32)
-                genes = [str(g) for g in c_npz["genes"]]
-                if obs_mat.ndim == 2 and pred_mat.ndim == 2 and obs_mat.shape[1] == pred_mat.shape[1]:
+            with np.load(oof_path, allow_pickle=True) as oof_npz:
+                pred_mat = np.asarray(oof_npz["pred_deltas"], dtype=np.float32) if "pred_deltas" in oof_npz else None
+                obs_mat = np.asarray(oof_npz["true_deltas"], dtype=np.float32) if "true_deltas" in oof_npz else None
+                genes: list[str] | None = [str(g) for g in oof_npz["genes"].tolist()] if "genes" in oof_npz else None
+                row_mask = np.ones(pred_mat.shape[0], dtype=bool) if pred_mat is not None else None
+                if row_mask is not None:
+                    if "covered_mask" in oof_npz:
+                        row_mask &= np.asarray(oof_npz["covered_mask"], dtype=bool)
+                    if "is_unseen_cell_line" in oof_npz:
+                        row_mask &= np.asarray(oof_npz["is_unseen_cell_line"], dtype=bool)
+                    if "is_bonus" in oof_npz:
+                        row_mask &= ~np.asarray(oof_npz["is_bonus"], dtype=bool)
+                    if "is_exploratory" in oof_npz:
+                        row_mask &= ~np.asarray(oof_npz["is_exploratory"], dtype=bool)
+
+            # Fallback to tier2_lusc_contrasts.npz if OOF NPZ lacks true_deltas or genes
+            if (obs_mat is None or genes is None) and artifacts.tier2_contrasts_npz is not None and Path(artifacts.tier2_contrasts_npz).is_file():
+                import json
+
+                with np.load(artifacts.tier2_contrasts_npz, allow_pickle=True) as c_npz:
+                    if obs_mat is None and "delta_lfc" in c_npz:
+                        obs_mat = np.asarray(c_npz["delta_lfc"], dtype=np.float32)
+                    if genes is None:
+                        if "genes" in c_npz:
+                            genes = [str(g) for g in c_npz["genes"].tolist()]
+                        elif "metadata_json" in c_npz:
+                            meta_c = json.loads(str(c_npz["metadata_json"].item()))
+                            genes = [str(g) for g in meta_c.get("genes", [])]
+
+            if (
+                obs_mat is not None
+                and pred_mat is not None
+                and genes is not None
+                and obs_mat.ndim == 2
+                and pred_mat.ndim == 2
+                and obs_mat.shape[1] == pred_mat.shape[1]
+                and len(genes) == obs_mat.shape[1]
+            ):
+                if row_mask is not None and row_mask.shape[0] == pred_mat.shape[0] and int(np.sum(row_mask)) >= 2:
+                    if obs_mat.shape[0] == pred_mat.shape[0]:
+                        obs_sel = obs_mat[row_mask]
+                        pred_sel = pred_mat[row_mask]
+                    else:
+                        n_show = min(obs_mat.shape[0], pred_mat.shape[0])
+                        obs_sel, pred_sel = obs_mat[:n_show], pred_mat[:n_show]
+                else:
                     n_show = min(obs_mat.shape[0], pred_mat.shape[0])
-                    var_rank = np.argsort(-np.std(obs_mat[:n_show], axis=0))[:20]
-                    k_c = min(6, n_show)
-                    mat = np.vstack([obs_mat[:k_c, var_rank], pred_mat[:k_c, var_rank]])
-                    vmax = float(np.nanpercentile(np.abs(mat), 96)) or 1.0
-                    im = ax_d.imshow(mat, cmap="RdBu_r", vmin=-vmax, vmax=vmax, aspect="auto")
-                    ax_d.axhline(k_c - 0.5, color="black", linewidth=1.4)
-                    ax_d.set_xticks(np.arange(len(var_rank)))
-                    ax_d.set_xticklabels([genes[g] for g in var_rank], rotation=60, ha="right", fontsize=6.2)
-                    ax_d.set_yticks([k_c / 2 - 0.5, k_c + k_c / 2 - 0.5])
-                    ax_d.set_yticklabels(["Observed\nLFC", "Calibrated\nOOF LFC"], fontsize=7.5)
-                    ax_d.set_title("Representative LUSC Top-20 DEG Profiles (Observed vs OOF)", loc="left")
-                    cbar = fig.colorbar(im, ax=ax_d, fraction=0.045, pad=0.03)
-                    cbar.set_label("log2FC", fontsize=7.5)
-                    rendered_heatmap = True
+                    obs_sel, pred_sel = obs_mat[:n_show], pred_mat[:n_show]
+
+                # Pick up to 6 contrasts with strongest observed DEG dynamic range & top-20 variable DEGs
+                k_c = min(6, obs_sel.shape[0])
+                c_order = np.argsort(-np.nanstd(obs_sel, axis=1))[:k_c]
+                obs_sub = obs_sel[c_order]
+                pred_sub = pred_sel[c_order]
+                var_rank = np.argsort(-np.nanstd(obs_sub, axis=0))[: min(20, obs_sub.shape[1])]
+                mat = np.vstack([obs_sub[:, var_rank], pred_sub[:, var_rank]])
+                vmax = float(np.nanpercentile(np.abs(mat), 96)) or 1.0
+                im = ax_d.imshow(mat, cmap="RdBu_r", vmin=-vmax, vmax=vmax, aspect="auto")
+                ax_d.axhline(k_c - 0.5, color="black", linewidth=1.4)
+                ax_d.set_xticks(np.arange(len(var_rank)))
+                ax_d.set_xticklabels([genes[g] for g in var_rank], rotation=60, ha="right", fontsize=6.2)
+                ax_d.set_yticks([k_c / 2 - 0.5, k_c + k_c / 2 - 0.5])
+                ax_d.set_yticklabels(["Observed\nLFC", "Calibrated\nOOF LFC"], fontsize=7.5)
+                ax_d.set_title("Representative LUSC Top-20 DEG Profiles (Observed vs OOF)", loc="left")
+                cbar = fig.colorbar(im, ax=ax_d, fraction=0.045, pad=0.03)
+                cbar.set_label("log2FC", fontsize=7.5)
+                rendered_heatmap = True
         except Exception:
             rendered_heatmap = False
 
     if not rendered_heatmap:
-        pc_frames = [df for df in (artifacts.tier2_decoder_sweep, artifacts.cal_per_contrast, artifacts.tier2_baselines_per_contrast) if df is not None]
+        pc_frames = [df for df in (artifacts.tier2_decoder_sweep, artifacts.tier2_baselines_per_contrast, artifacts.cal_per_contrast) if df is not None]
         if pc_frames:
-            pc_all = pd.concat(pc_frames, ignore_index=True)
-            m_cal = "cellgemma_lusc_bulk_loso" if "cellgemma_lusc_bulk_loso" in set(pc_all["method"]) else str(prim["method"].iloc[-1])
-            m_pre = "cellgemma_tahoe__raw_log2cpm" if "cellgemma_tahoe__raw_log2cpm" in set(pc_all["method"]) else str(prim["method"].iloc[0])
-            sub_cal = pc_all[pc_all["method"] == m_cal].set_index("contrast_id")
-            sub_pre = pc_all[pc_all["method"] == m_pre].set_index("contrast_id")
-            shared = sorted(set(sub_cal.index) & set(sub_pre.index))
-            if shared:
-                x_p = pd.to_numeric(sub_pre.loc[shared, "pearson_delta"], errors="coerce").to_numpy(dtype=float)
-                y_p = pd.to_numeric(sub_cal.loc[shared, "pearson_delta"], errors="coerce").to_numpy(dtype=float)
-                ax_d.scatter(x_p, y_p, c=OKABE_ITO["green"], s=34, alpha=0.82, edgecolors="#333333", linewidth=0.45)
-                lo_d = min(float(np.nanmin(x_p)), float(np.nanmin(y_p)), -0.05) - 0.03
-                hi_d = max(float(np.nanmax(x_p)), float(np.nanmax(y_p)), 0.25) + 0.03
-                ax_d.plot([lo_d, hi_d], [lo_d, hi_d], "--", color=OKABE_ITO["grey"], linewidth=1.1)
-                ax_d.set_xlim(lo_d, hi_d)
-                ax_d.set_ylim(lo_d, hi_d)
-                ax_d.set_xlabel(f"{_short_method_label(m_pre)} Pearson Δ")
-                ax_d.set_ylabel(f"{_short_method_label(m_cal)} Pearson Δ")
-                ax_d.set_title("Per-Contrast Lift: Calibrated vs Naive Pretrained", loc="left")
-                n_up = int(np.sum(y_p > x_p))
-                ax_d.text(
-                    0.05,
-                    0.93,
-                    f"Improved: {n_up}/{len(shared)} contrasts\nMean gain: {np.nanmean(y_p - x_p):+.4f}",
-                    transform=ax_d.transAxes,
-                    va="top",
-                    fontsize=7.6,
-                    bbox={"boxstyle": "round,pad=0.35", "facecolor": OKABE_ITO["pale_green"], "edgecolor": OKABE_ITO["green"], "linewidth": 0.8},
+            pc_all = _filter_unseen_primary(pd.concat(pc_frames, ignore_index=True))
+            if {"method", "contrast_id", "pearson_delta"} <= set(pc_all.columns):
+                pc_all = pc_all.drop_duplicates(subset=["method", "contrast_id"], keep="last")
+                avail_m = set(pc_all["method"].astype(str))
+                m_cal = "cellgemma_lusc_bulk_loso" if "cellgemma_lusc_bulk_loso" in avail_m else str(prim["method"].iloc[-1])
+                m_pre = "cellgemma_tahoe__raw_log2cpm" if "cellgemma_tahoe__raw_log2cpm" in avail_m else (
+                    "cellgemma_rpe1__replogle_depth_S12142" if "cellgemma_rpe1__replogle_depth_S12142" in avail_m else str(prim["method"].iloc[0])
                 )
-                style_axis(ax_d, grid_axis="both")
+                sub_cal = pc_all[pc_all["method"].astype(str) == m_cal][["contrast_id", "pearson_delta"]].rename(columns={"pearson_delta": "y_cal"})
+                sub_pre = pc_all[pc_all["method"].astype(str) == m_pre][["contrast_id", "pearson_delta"]].rename(columns={"pearson_delta": "x_pre"})
+                merged = pd.merge(sub_pre, sub_cal, on="contrast_id", how="inner")
+                merged["x_pre"] = pd.to_numeric(merged["x_pre"], errors="coerce")
+                merged["y_cal"] = pd.to_numeric(merged["y_cal"], errors="coerce")
+                merged = merged.dropna(subset=["x_pre", "y_cal"])
+                if not merged.empty:
+                    x_p = merged["x_pre"].to_numpy(dtype=float)
+                    y_p = merged["y_cal"].to_numpy(dtype=float)
+                    ax_d.scatter(x_p, y_p, c=OKABE_ITO["green"], s=34, alpha=0.82, edgecolors="#333333", linewidth=0.45)
+                    lo_d = min(float(np.min(x_p)), float(np.min(y_p)), -0.05) - 0.03
+                    hi_d = max(float(np.max(x_p)), float(np.max(y_p)), 0.25) + 0.03
+                    ax_d.plot([lo_d, hi_d], [lo_d, hi_d], "--", color=OKABE_ITO["grey"], linewidth=1.1)
+                    ax_d.set_xlim(lo_d, hi_d)
+                    ax_d.set_ylim(lo_d, hi_d)
+                    ax_d.set_xlabel(f"{_short_method_label(m_pre)} Pearson Δ")
+                    ax_d.set_ylabel(f"{_short_method_label(m_cal)} Pearson Δ")
+                    ax_d.set_title("Per-Contrast Lift: Calibrated vs Naive Pretrained", loc="left")
+                    n_up = int(np.sum(y_p > x_p))
+                    ax_d.text(
+                        0.05,
+                        0.93,
+                        f"Improved: {n_up}/{len(x_p)} contrasts\nMean gain: {np.mean(y_p - x_p):+.4f}",
+                        transform=ax_d.transAxes,
+                        va="top",
+                        fontsize=7.6,
+                        bbox={"boxstyle": "round,pad=0.35", "facecolor": OKABE_ITO["pale_green"], "edgecolor": OKABE_ITO["green"], "linewidth": 0.8},
+                    )
+                    style_axis(ax_d, grid_axis="both")
+                else:
+                    ax_d.axis("off")
+                    ax_d.text(0.5, 0.5, "Per-contrast paired data unavailable", ha="center", va="center")
             else:
                 ax_d.axis("off")
                 ax_d.text(0.5, 0.5, "Per-contrast paired data unavailable", ha="center", va="center")
@@ -531,20 +617,57 @@ def render_figure_3(
     add_panel_label(ax_a, "A", x=-0.14, y=1.06)
 
     if "calibration_slope_mean" in prim.columns and "overprediction_rate_mean" in prim.columns:
-        plot_a = prim.dropna(subset=["calibration_slope_mean", "overprediction_rate_mean"]).copy()
+        plot_a = prim.copy()
+        plot_a["calibration_slope_mean"] = pd.to_numeric(plot_a["calibration_slope_mean"], errors="coerce")
+        plot_a["overprediction_rate_mean"] = pd.to_numeric(plot_a["overprediction_rate_mean"], errors="coerce")
+        plot_a = plot_a.dropna(subset=["calibration_slope_mean", "overprediction_rate_mean"])
+        # Filter to CellGemma decoders & calibration ablations (exclude zero-delta / non-decoder baselines)
+        dec_mask = plot_a["method"].astype(str).str.startswith(("cellgemma_", "ablation_"))
+        if dec_mask.any():
+            plot_a = plot_a[dec_mask]
+
+        highlight_methods = {
+            "cellgemma_lusc_bulk_loso",
+            "cellgemma_lusc_bulk_loco",
+            "ablation_lusc_bulk_loso__ground_truth_ranked",
+            "cellgemma_rpe1__replogle_depth_S12142",
+            "cellgemma_tahoe__raw_log2cpm",
+            "cellgemma_l1000__raw_log2cpm",
+        }
         for _, row in plot_a.iterrows():
             m = str(row["method"])
             sx = float(row["calibration_slope_mean"])
             sy = float(row["overprediction_rate_mean"])
-            col = OKABE_ITO["green"] if "lusc_bulk" in m else (OKABE_ITO["vermilion"] if "ground_truth" in m else OKABE_ITO["orange"])
-            mk = "D" if "lusc_bulk" in m else ("s" if "ground_truth" in m else "o")
-            ax_a.scatter(sx, sy, color=col, marker=mk, s=55, edgecolors="#333333", linewidth=0.6, zorder=4)
-            ax_a.annotate(_short_method_label(m), (sx, sy), xytext=(5, 4), textcoords="offset points", fontsize=6.5, color=OKABE_ITO["black"])
+            is_cal = "lusc_bulk" in m and not m.startswith("ablation_")
+            is_gt = "ground_truth_ranked" in m
+            is_hi = m in highlight_methods or len(plot_a) <= 8
+            col = OKABE_ITO["green"] if is_cal else (OKABE_ITO["vermilion"] if is_gt else OKABE_ITO["orange"])
+            mk = "D" if is_cal else ("s" if is_gt else "o")
+            ax_a.scatter(
+                sx,
+                sy,
+                color=col,
+                marker=mk,
+                s=62 if is_hi else 28,
+                alpha=0.95 if is_hi else 0.45,
+                edgecolors="#333333",
+                linewidth=0.6 if is_hi else 0.35,
+                zorder=5 if is_hi else 3,
+            )
+            if is_hi:
+                dy = 6 if "loco" not in m else -11
+                ax_a.annotate(_short_method_label(m), (sx, sy), xytext=(5, dy), textcoords="offset points", fontsize=6.4, fontweight="bold" if is_cal or is_gt else "normal", color=OKABE_ITO["black"])
         ax_a.axvline(1.0, linestyle="--", color=OKABE_ITO["grey"], linewidth=1.0, label="Ideal slope = 1.0")
         ax_a.set_xlabel("OLS Calibration Slope (Ideal = 1.0)")
         ax_a.set_ylabel("Overprediction Rate P(|pred| > |obs|)")
         ax_a.set_title("Calibration Fidelity: Calibrated vs Pretrained", loc="left")
-        ax_a.legend(loc="upper right", fontsize=7.0)
+        handles_a = [
+            plt.Line2D([0], [0], marker="D", color="w", markerfacecolor=OKABE_ITO["green"], markeredgecolor="#333333", markersize=6.5, label="Calibrated LUSC Bulk"),
+            plt.Line2D([0], [0], marker="s", color="w", markerfacecolor=OKABE_ITO["vermilion"], markeredgecolor="#333333", markersize=6.0, label="GT-Ranked Exposure"),
+            plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=OKABE_ITO["orange"], markeredgecolor="#333333", markersize=6.0, label="Naive Pretrained / Other"),
+            plt.Line2D([0], [0], linestyle="--", color=OKABE_ITO["grey"], lw=1.0, label="Ideal slope = 1.0"),
+        ]
+        ax_a.legend(handles=handles_a, loc="upper right", fontsize=6.5)
         style_axis(ax_a, grid_axis="both")
     else:
         ax_a.axis("off")
@@ -588,24 +711,50 @@ def render_figure_3(
     ax_c = fig.add_subplot(gs[1, 0])
     add_panel_label(ax_c, "C", x=-0.16, y=1.06)
 
+    ab_frames: list[pd.DataFrame] = []
     if artifacts.cal_ablations_per_contrast is not None and not artifacts.cal_ablations_per_contrast.empty:
-        ab_df = artifacts.cal_ablations_per_contrast.copy()
+        ab_frames.append(_filter_unseen_primary(artifacts.cal_ablations_per_contrast))
+    if artifacts.cal_per_contrast is not None and not artifacts.cal_per_contrast.empty and "method" in artifacts.cal_per_contrast.columns:
+        ref_loso = _filter_unseen_primary(artifacts.cal_per_contrast)
+        ref_loso = ref_loso[ref_loso["method"].astype(str) == "cellgemma_lusc_bulk_loso"]
+        if not ref_loso.empty:
+            ab_frames.append(ref_loso)
+
+    if ab_frames:
+        ab_df = pd.concat(ab_frames, ignore_index=True)
         grp_col = "ablation" if "ablation" in ab_df.columns else "method"
+        if "contrast_id" in ab_df.columns:
+            ab_df = ab_df.drop_duplicates(subset=[grp_col, "contrast_id"], keep="last")
+        ab_df["pearson_delta"] = pd.to_numeric(ab_df["pearson_delta"], errors="coerce")
+        if "calibration_slope" in ab_df.columns:
+            ab_df["calibration_slope"] = pd.to_numeric(ab_df["calibration_slope"], errors="coerce")
+        if "overprediction_rate" in ab_df.columns:
+            ab_df["overprediction_rate"] = pd.to_numeric(ab_df["overprediction_rate"], errors="coerce")
         ab_sum = ab_df.groupby(grp_col, as_index=False).agg(
             pearson=("pearson_delta", "mean"),
             slope=("calibration_slope", "mean") if "calibration_slope" in ab_df.columns else ("pearson_delta", "mean"),
             overpred=("overprediction_rate", "mean") if "overprediction_rate" in ab_df.columns else ("pearson_delta", "mean"),
-        ).sort_values("pearson", ascending=True)
+        ).dropna(subset=["pearson"]).sort_values("pearson", ascending=True)
         y_c = np.arange(len(ab_sum))
-        c_bars = [OKABE_ITO["vermilion"] if "ground_truth" in str(m) else (OKABE_ITO["green"] if "generated" in str(m) or "lusc_bulk" in str(m) else OKABE_ITO["sky"]) for m in ab_sum[grp_col]]
+        c_bars = [
+            OKABE_ITO["vermilion"]
+            if "ground_truth" in str(m)
+            else (
+                OKABE_ITO["green"]
+                if (str(m) == "cellgemma_lusc_bulk_loso" or "generated" in str(m))
+                else OKABE_ITO["sky"]
+            )
+            for m in ab_sum[grp_col]
+        ]
         ax_c.barh(y_c, ab_sum["pearson"].to_numpy(dtype=float), color=c_bars, height=0.62, edgecolor="#333333", linewidth=0.55)
         ax_c.set_yticks(y_c)
-        ax_c.set_yticklabels([_short_method_label(str(m)) for m in ab_sum[grp_col]], fontsize=7.2)
+        ax_c.set_yticklabels([_short_method_label(str(m)) for m in ab_sum[grp_col]], fontsize=6.9)
         ax_c.set_xlabel("Mean Pearson Δ")
         ax_c.set_title("Stage 1 Exposure-Bias & Post-Hoc Ablations", loc="left")
         for yi, (_, rr) in enumerate(ab_sum.iterrows()):
-            ax_c.text(float(rr["pearson"]) + 0.004, yi, f"r={rr['pearson']:.3f} | slope={rr['slope']:.2f}", va="center", fontsize=6.8)
-        ax_c.set_xlim(0, max(0.24, float(ab_sum["pearson"].max()) + 0.08))
+            slope_txt = f" | slope={rr['slope']:.2f}" if np.isfinite(rr["slope"]) else ""
+            ax_c.text(float(rr["pearson"]) + 0.004, yi, f"r={rr['pearson']:.3f}{slope_txt}", va="center", fontsize=6.6)
+        ax_c.set_xlim(min(0.0, float(ab_sum["pearson"].min()) - 0.01), max(0.24, float(ab_sum["pearson"].max()) + 0.095))
         style_axis(ax_c, grid_axis="x")
     else:
         ax_c.axis("off")

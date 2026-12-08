@@ -249,38 +249,38 @@ def build_table_2_performance(artifacts: PaperArtifacts) -> pd.DataFrame:
         if prim.empty:
             prim = strat_all[strat_all["stratum"] == "overall_unseen_all"].copy()
         prim["pearson_delta_mean"] = pd.to_numeric(prim["pearson_delta_mean"], errors="coerce")
-        prim = prim.sort_values("pearson_delta_mean", ascending=False)
+        prim = prim.dropna(subset=["pearson_delta_mean"]).sort_values("pearson_delta_mean", ascending=False)
 
         paired_all = pd.concat(paired_frames, ignore_index=True) if paired_frames else pd.DataFrame()
         for _, r in prim.iterrows():
             m = str(r["method"])
             r_mean = float(r["pearson_delta_mean"])
-            lo = float(r.get("pearson_delta_ci_low", np.nan))
-            hi = float(r.get("pearson_delta_ci_high", np.nan))
+            lo = float(pd.to_numeric(r.get("pearson_delta_ci_low", np.nan), errors="coerce"))
+            hi = float(pd.to_numeric(r.get("pearson_delta_ci_high", np.nan), errors="coerce"))
             ci_txt = f"{r_mean:.4f} [{lo:.3f}, {hi:.3f}]" if (np.isfinite(lo) and np.isfinite(hi)) else f"{r_mean:.4f}"
-            d50 = float(r.get("top50_dir_match_mean", np.nan))
-            slope = float(r.get("calibration_slope_mean", np.nan))
-            over = float(r.get("overprediction_rate_mean", np.nan))
+            d50 = float(pd.to_numeric(r.get("top50_dir_match_mean", np.nan), errors="coerce"))
+            slope = float(pd.to_numeric(r.get("calibration_slope_mean", np.nan), errors="coerce"))
+            over = float(pd.to_numeric(r.get("overprediction_rate_mean", np.nan), errors="coerce"))
             cal_txt = f"slope={slope:.3f}, over={over:.3f}" if (np.isfinite(slope) and np.isfinite(over)) else (f"slope={slope:.3f}" if np.isfinite(slope) else "--")
 
             p_txt = "--"
             if not paired_all.empty and "comparator_method" in paired_all.columns:
                 p_sub = paired_all[
-                    (paired_all["comparator_method"] == m)
-                    & (paired_all["metric"] == "pearson_delta")
-                    & (paired_all["stratum"].isin(["overall_unseen_primary", "overall_unseen_all"]))
+                    (paired_all["comparator_method"].astype(str) == m)
+                    & (paired_all["metric"].astype(str) == "pearson_delta")
+                    & (paired_all["stratum"].astype(str).isin(["overall_unseen_primary", "overall_unseen_all"]))
                 ]
                 if not p_sub.empty:
                     p_row = p_sub.iloc[0]
-                    p_val = float(p_row.get("p_adj", np.nan))
-                    mdiff = float(p_row.get("mean_diff", np.nan))
+                    p_val = float(pd.to_numeric(p_row.get("p_adj", np.nan), errors="coerce"))
+                    mdiff = float(pd.to_numeric(p_row.get("mean_diff", np.nan), errors="coerce"))
                     if np.isfinite(p_val):
                         p_txt = f"Δ={mdiff:+.4f}, p_adj={p_val:.3g}"
             rows.append(
                 {
                     "Tier / Stratum": "Tier 2: Unseen Bulk LUSC (Primary)",
                     "Method / Decoder": m,
-                    "n": int(r.get("n_contrasts", 31)),
+                    "n": int(pd.to_numeric(r.get("n_contrasts", 31), errors="coerce") or 31),
                     "Pearson Δ [95% CI]": ci_txt,
                     "Top-50 DirMatch": f"{d50:.3f}" if np.isfinite(d50) else "--",
                     "Cal. Slope / MSE": cal_txt,
