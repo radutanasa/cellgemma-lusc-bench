@@ -82,15 +82,51 @@ def _short_method_label(name: str) -> str:
         "ablation_lusc_bulk_loso__mean_pert": "LUSC Bulk (mean_pert)",
         "ablation_lusc_bulk_loso__tahoe_depth_S1543": "LUSC Bulk (S=1543 view)",
         "ablation_lusc_bulk_loso__replogle_depth_S12142": "LUSC Bulk (S=12142 view)",
-        "ablation_global_scalar_loso": "Post-Hoc Global Affine",
-        "ablation_per_gene_ridge_loso": "Post-Hoc Per-Gene Ridge",
-        "ablation_pretrained_residual_loso": "Post-Hoc Pretrained Residual",
+        "ablation_global_scalar_loso": "Global Scalar Affine (LOSO)",
+        "ablation_global_scalar_affine_loso": "Global Scalar Affine (LOSO)",
+        "ablation_per_gene_ridge_loso": "Per-Gene Ridge (LOSO)",
+        "ablation_pretrained_residual_loso": "Pretrained Residual Decoder (LOSO)",
+        "ablation_pretrained_residual_decoder_loso": "Pretrained Residual Decoder (LOSO)",
         "ground_truth_ranked": "GT-Ranked Exposure Ablation",
         "cellgemma_generated": "Stage 1 Generated (LOSO)",
     }
     if name in mapping:
         return mapping[name]
     return name.replace("ablation_", "Abl: ").replace("cellgemma_", "CG ").replace("__", " | ").replace("_", " ")
+
+
+def _compact_tier2_label(name: str) -> str:
+    """Concise y-axis labels for Figure 2 Panel B so Panel B clears Panel A comfortably."""
+    compact = {
+        "cellgemma_lusc_bulk_loso": "LUSC Bulk (LOSO)",
+        "cellgemma_lusc_bulk_loco": "LUSC Bulk (LOCO)",
+        "cellgemma_rpe1__replogle_depth_S12142": "RPE1 (S=12142)",
+        "cellgemma_rpe1__raw_log2cpm": "RPE1 (raw)",
+        "cellgemma_rpe1__tahoe_depth_S1543": "RPE1 (S=1543)",
+        "cellgemma_tahoe__raw_log2cpm": "Tahoe (raw)",
+        "cellgemma_tahoe__tahoe_depth_S1543": "Tahoe (S=1543)",
+        "cellgemma_l1000__raw_log2cpm": "L1000 (raw)",
+        "cellgemma_k562__replogle_depth_S12142": "K562 (S=12142)",
+        "cellgemma_norman__replogle_depth_S12142": "Norman (S=12142)",
+    }
+    return compact.get(name, _short_method_label(name).replace("CellGemma + ", ""))
+
+
+def _row_zscore_clipped(mat: np.ndarray, *, clip: float = 2.5) -> np.ndarray:
+    """Row-standardize a 2D array safely (zero-variance rows -> 0.0) and clip to [-clip, +clip]."""
+    arr = np.asarray(mat, dtype=np.float64)
+    out = np.zeros_like(arr, dtype=np.float64)
+    for i in range(arr.shape[0]):
+        row = arr[i]
+        finite = np.isfinite(row)
+        if int(np.sum(finite)) < 2:
+            continue
+        mu = float(np.mean(row[finite]))
+        sd = float(np.std(row[finite]))
+        if sd > 1e-12:
+            z = (row[finite] - mu) / sd
+            out[i, finite] = np.clip(z, -float(clip), float(clip))
+    return out
 
 
 def _filter_unseen_primary(df: pd.DataFrame) -> pd.DataFrame:
@@ -332,8 +368,8 @@ def render_figure_2(
     assert artifacts.tier1_per_drug is not None
 
     apply_publication_style(font_scale=1.0)
-    fig = plt.figure(figsize=(12.4, 8.4))
-    gs = fig.add_gridspec(2, 2, hspace=0.40, wspace=0.32)
+    fig = plt.figure(figsize=(13.2, 8.6))
+    gs = fig.add_gridspec(2, 2, hspace=0.42, wspace=0.54)
 
     # --- Panel A: Tier 1 SW 900 (n=100 drugs) Paired Comparison ---
     ax_a = fig.add_subplot(gs[0, 0])
@@ -403,18 +439,18 @@ def render_figure_2(
     ax_b.barh(y_b, means_b, xerr=xerr_b, color=bar_cols, height=0.66, capsize=2.5, edgecolor="#333333", linewidth=0.55, error_kw={"lw": 0.9, "color": "#333333"})
     ax_b.axvline(0.0, color="#333333", linewidth=0.8)
     ax_b.set_yticks(y_b)
-    ax_b.set_yticklabels([_short_method_label(str(m)) for m in prim["method"]], fontsize=7.2)
+    ax_b.set_yticklabels([_compact_tier2_label(str(m)) for m in prim["method"]], fontsize=7.3)
     ax_b.set_xlabel("Mean Pearson Δ (95% Bootstrap CI)")
     ax_b.set_title("Tier 2 Unseen Bulk LUSC (n=31 Primary)", loc="left")
     for yi, v, hi_v in zip(y_b, means_b, hi_b):
-        ax_b.text(max(v, hi_v) + 0.006, yi, f"{v:.3f}", va="center", ha="left", fontsize=7.0)
-    ax_b.set_xlim(min(-0.02, float(np.min(lo_b)) - 0.01), max(0.24, float(np.max(hi_b)) + 0.045))
+        ax_b.text(max(v, hi_v) + 0.005, yi, f"{v:.3f}", va="center", ha="left", fontsize=7.0)
+    ax_b.set_xlim(min(-0.02, float(np.min(lo_b)) - 0.01), max(0.295, float(np.max(hi_b)) + 0.075))
     handles_b = [
         mpatches.Patch(facecolor=OKABE_ITO["green"], label="Calibrated LUSC Bulk"),
         mpatches.Patch(facecolor=OKABE_ITO["blue"], label="In-domain Baselines"),
         mpatches.Patch(facecolor=OKABE_ITO["orange"], label="Naive Pretrained"),
     ]
-    ax_b.legend(handles=handles_b, loc="lower right", fontsize=6.8)
+    ax_b.legend(handles=handles_b, loc="lower right", fontsize=6.7, framealpha=0.95)
     style_axis(ax_b, grid_axis="x")
 
     # --- Panel C: Tier 2 Stratified Performance by Biological Modality ---
@@ -442,9 +478,10 @@ def render_figure_2(
     ax_c.axhline(0.0, color="#333333", linewidth=0.8)
     ax_c.set_xticks(x_c)
     ax_c.set_xticklabels([STRATUM_LABELS[s] for s in target_strata], fontsize=7.2)
+    ax_c.set_ylim(min(-0.11, ax_c.get_ylim()[0] - 0.01), max(0.295, ax_c.get_ylim()[1] + 0.06))
     ax_c.set_ylabel("Mean Pearson Δ")
     ax_c.set_title("Tier 2 Performance Stratified by Biological Modality", loc="left")
-    ax_c.legend(loc="upper right", fontsize=6.6, ncol=1)
+    ax_c.legend(loc="upper right", fontsize=6.6, ncol=1, framealpha=0.95)
     style_axis(ax_c, grid_axis="y")
 
     # --- Panel D: Representative DEG Heatmap (from OOF .npz or contrasts .npz) OR Paired Per-Contrast Scatter ---
@@ -504,23 +541,26 @@ def render_figure_2(
                     n_show = min(obs_mat.shape[0], pred_mat.shape[0])
                     obs_sel, pred_sel = obs_mat[:n_show], pred_mat[:n_show]
 
-                # Pick up to 6 contrasts with strongest observed DEG dynamic range & top-20 variable DEGs
+                # Pick up to 6 contrasts with strongest observed DEG dynamic range & top-20 variable DEGs;
+                # row-standardize each contrast (z-score clipped to [-2.5, +2.5]) so directional concordance
+                # between raw Observed LFC and shrinkage-calibrated OOF LFC is immediately legible.
                 k_c = min(6, obs_sel.shape[0])
                 c_order = np.argsort(-np.nanstd(obs_sel, axis=1))[:k_c]
                 obs_sub = obs_sel[c_order]
                 pred_sub = pred_sel[c_order]
                 var_rank = np.argsort(-np.nanstd(obs_sub, axis=0))[: min(20, obs_sub.shape[1])]
-                mat = np.vstack([obs_sub[:, var_rank], pred_sub[:, var_rank]])
-                vmax = float(np.nanpercentile(np.abs(mat), 96)) or 1.0
-                im = ax_d.imshow(mat, cmap="RdBu_r", vmin=-vmax, vmax=vmax, aspect="auto")
-                ax_d.axhline(k_c - 0.5, color="black", linewidth=1.4)
+                z_obs = _row_zscore_clipped(obs_sub[:, var_rank], clip=2.5)
+                z_pred = _row_zscore_clipped(pred_sub[:, var_rank], clip=2.5)
+                mat = np.vstack([z_obs, z_pred])
+                im = ax_d.imshow(mat, cmap="RdBu_r", vmin=-2.5, vmax=2.5, aspect="auto")
+                ax_d.axhline(k_c - 0.5, color="black", linewidth=1.8)
                 ax_d.set_xticks(np.arange(len(var_rank)))
                 ax_d.set_xticklabels([genes[g] for g in var_rank], rotation=60, ha="right", fontsize=6.2)
                 ax_d.set_yticks([k_c / 2 - 0.5, k_c + k_c / 2 - 0.5])
                 ax_d.set_yticklabels(["Observed\nLFC", "Calibrated\nOOF LFC"], fontsize=7.5)
-                ax_d.set_title("Representative LUSC Top-20 DEG Profiles (Observed vs OOF)", loc="left")
+                ax_d.set_title("Top-20 LUSC DEGs (z-scored; raw OOF shrinkage-calibrated)", loc="left", fontsize=8.8)
                 cbar = fig.colorbar(im, ax=ax_d, fraction=0.045, pad=0.03)
-                cbar.set_label("log2FC", fontsize=7.5)
+                cbar.set_label("Normalized LFC (per-contrast z-score)", fontsize=7.2)
                 rendered_heatmap = True
         except Exception:
             rendered_heatmap = False
@@ -634,6 +674,14 @@ def render_figure_3(
             "cellgemma_tahoe__raw_log2cpm",
             "cellgemma_l1000__raw_log2cpm",
         }
+        label_offsets: dict[str, tuple[float, float]] = {
+            "cellgemma_lusc_bulk_loso": (10, 12),
+            "cellgemma_lusc_bulk_loco": (10, -14),
+            "ablation_lusc_bulk_loso__ground_truth_ranked": (10, -4),
+            "cellgemma_l1000__raw_log2cpm": (10, 4),
+            "cellgemma_tahoe__raw_log2cpm": (-36, 18),
+            "cellgemma_rpe1__replogle_depth_S12142": (12, 16),
+        }
         for _, row in plot_a.iterrows():
             m = str(row["method"])
             sx = float(row["calibration_slope_mean"])
@@ -655,9 +703,20 @@ def render_figure_3(
                 zorder=5 if is_hi else 3,
             )
             if is_hi:
-                dy = 6 if "loco" not in m else -11
-                ax_a.annotate(_short_method_label(m), (sx, sy), xytext=(5, dy), textcoords="offset points", fontsize=6.4, fontweight="bold" if is_cal or is_gt else "normal", color=OKABE_ITO["black"])
+                ofs = label_offsets.get(m, (8, 6))
+                ax_a.annotate(
+                    _short_method_label(m),
+                    (sx, sy),
+                    xytext=ofs,
+                    textcoords="offset points",
+                    fontsize=6.3,
+                    fontweight="bold" if is_cal or is_gt else "normal",
+                    color=OKABE_ITO["black"],
+                    arrowprops={"arrowstyle": "-", "color": "#666666", "lw": 0.65, "shrinkA": 0, "shrinkB": 3},
+                )
         ax_a.axvline(1.0, linestyle="--", color=OKABE_ITO["grey"], linewidth=1.0, label="Ideal slope = 1.0")
+        y_max_a = max(0.092, float(plot_a["overprediction_rate_mean"].max()) * 1.15)
+        ax_a.set_ylim(-0.004, y_max_a)
         ax_a.set_xlabel("OLS Calibration Slope (Ideal = 1.0)")
         ax_a.set_ylabel("Overprediction Rate P(|pred| > |obs|)")
         ax_a.set_title("Calibration Fidelity: Calibrated vs Pretrained", loc="left")
@@ -667,7 +726,7 @@ def render_figure_3(
             plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=OKABE_ITO["orange"], markeredgecolor="#333333", markersize=6.0, label="Naive Pretrained / Other"),
             plt.Line2D([0], [0], linestyle="--", color=OKABE_ITO["grey"], lw=1.0, label="Ideal slope = 1.0"),
         ]
-        ax_a.legend(handles=handles_a, loc="upper right", fontsize=6.5)
+        ax_a.legend(handles=handles_a, loc="upper right", fontsize=6.4, framealpha=0.95)
         style_axis(ax_a, grid_axis="both")
     else:
         ax_a.axis("off")
@@ -697,6 +756,13 @@ def render_figure_3(
     ax_b.set_xscale("log")
     ax_b.set_xticks([1, 5, 10, 25, 50])
     ax_b.get_xaxis().set_major_formatter(plt.ScalarFormatter())
+    # Add generous top headroom on BOTH y-axes so upper-left legend floats cleanly above all curves
+    lo1, hi1 = ax_b.get_ylim()
+    span1 = max(hi1 - lo1, 1e-4)
+    ax_b.set_ylim(lo1 - 0.04 * span1, hi1 + 0.34 * span1)
+    lo2, hi2 = ax_b2.get_ylim()
+    span2 = max(hi2 - lo2, 1e-4)
+    ax_b2.set_ylim(lo2 - 0.04 * span2, hi2 + 0.38 * span2)
     ax_b.set_xlabel("Asymmetric Penalty α (Eq. M.10)")
     ax_b.set_ylabel("Mean Pearson Δ", color=OKABE_ITO["blue"])
     ax_b2.set_ylabel("Overprediction Rate", color=OKABE_ITO["vermilion"])
@@ -704,7 +770,7 @@ def render_figure_3(
     ax_b.set_title("Asymmetric Loss Sweep Across α ∈ {1, 5, 10, 25, 50}", loc="left")
     h1, l1 = ax_b.get_legend_handles_labels()
     h2, l2 = ax_b2.get_legend_handles_labels()
-    ax_b.legend(h1 + h2, l1 + l2, loc="best", fontsize=6.6)
+    ax_b.legend(h1 + h2, l1 + l2, loc="upper left", ncol=2, fontsize=6.4, framealpha=0.95)
     style_axis(ax_b, grid_axis="y")
 
     # --- Panel C: Exposure-Bias & Calibration Ablations ---
@@ -754,13 +820,13 @@ def render_figure_3(
         for yi, (_, rr) in enumerate(ab_sum.iterrows()):
             slope_txt = f" | slope={rr['slope']:.2f}" if np.isfinite(rr["slope"]) else ""
             ax_c.text(float(rr["pearson"]) + 0.004, yi, f"r={rr['pearson']:.3f}{slope_txt}", va="center", fontsize=6.6)
-        ax_c.set_xlim(min(0.0, float(ab_sum["pearson"].min()) - 0.01), max(0.24, float(ab_sum["pearson"].max()) + 0.095))
+        ax_c.set_xlim(min(0.0, float(ab_sum["pearson"].min()) - 0.01), max(0.275, float(ab_sum["pearson"].max()) + 0.115))
         style_axis(ax_c, grid_axis="x")
     else:
         ax_c.axis("off")
         ax_c.text(0.5, 0.5, "Calibration ablation CSV unavailable", ha="center", va="center")
 
-    # --- Panel D: LOSO vs LOCO Generalization & Quarantined HCC15 Cross-Assay Audit ---
+    # --- Panel D: LOSO vs LOCO Generalization & Optional Quarantined HCC15 Cross-Assay Audit ---
     ax_d = fig.add_subplot(gs[1, 1])
     add_panel_label(ax_d, "D", x=-0.14, y=1.06)
 
@@ -774,9 +840,20 @@ def render_figure_3(
         sub_m = prim[prim["method"] == m_key]
         if not sub_m.empty:
             bars_d.append((lbl, float(sub_m["pearson_delta_mean"].iloc[0]), col))
+
+    has_hcc15 = False
+    hc_r: float | None = None
     if artifacts.cal_hcc15_audit is not None and not artifacts.cal_hcc15_audit.empty and "pearson_delta" in artifacts.cal_hcc15_audit.columns:
-        hc_r = float(pd.to_numeric(artifacts.cal_hcc15_audit["pearson_delta"], errors="coerce").mean())
+        vals_hc = pd.to_numeric(artifacts.cal_hcc15_audit["pearson_delta"], errors="coerce").dropna()
+        if not vals_hc.empty:
+            hc_r = float(vals_hc.mean())
+    elif isinstance((artifacts.cal_summary or {}).get("quarantined_hcc15_audit"), Mapping):
+        raw_hc = (artifacts.cal_summary or {})["quarantined_hcc15_audit"].get("mean_pearson_delta")
+        if raw_hc is not None and np.isfinite(float(raw_hc)):
+            hc_r = float(raw_hc)
+    if hc_r is not None:
         bars_d.append(("Quarantined\nHCC15 L1000", hc_r, OKABE_ITO["grey"]))
+        has_hcc15 = True
 
     x_d = np.arange(len(bars_d))
     ax_d.bar(x_d, [b[1] for b in bars_d], color=[b[2] for b in bars_d], width=0.58, edgecolor="#333333", linewidth=0.55)
@@ -784,7 +861,10 @@ def render_figure_3(
     ax_d.set_xticks(x_d)
     ax_d.set_xticklabels([b[0] for b in bars_d], fontsize=7.3)
     ax_d.set_ylabel("Mean Pearson Δ")
-    ax_d.set_title("LOSO vs LOCO Parity & Quarantined HCC-15 Audit", loc="left")
+    ax_d.set_title(
+        "LOSO vs LOCO Parity & Quarantined HCC-15 Audit" if has_hcc15 else "LOSO vs LOCO Parity vs Naive Pretrained",
+        loc="left",
+    )
     for xi, (_, val, _) in enumerate(bars_d):
         ax_d.text(xi, val + (0.005 if val >= 0 else -0.012), f"{val:.4f}", ha="center", va="bottom" if val >= 0 else "top", fontsize=7.2, fontweight="bold")
     ax_d.set_ylim(min(-0.02, min((b[1] for b in bars_d), default=0.0) - 0.02), max(0.20, max((b[1] for b in bars_d), default=0.16) + 0.035))

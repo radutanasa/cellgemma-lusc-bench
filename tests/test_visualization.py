@@ -502,3 +502,76 @@ def test_production_drive_schema_regression_duplicates_mismatch_counts_and_real_
     assert not t2_df.empty
     assert "B1_zero_delta" not in set(t2_df["Method / Decoder"])  # NaN pearson cleanly skipped
 
+
+def test_table2_single_consistent_reference_zscore_zero_var_and_fig3_dynamic_title(tmp_path: Path):
+    """Verify Table 2 never mixes paired references, z-score handles zero-var safely, and Fig 3 labels/title work."""
+    from cellgemma_lusc.visualization.figures import _row_zscore_clipped, _short_method_label
+
+    # 1. Zero-variance & NaN row safety in Figure 2 Panel D z-scoring
+    raw = np.array([[5.0, 5.0, 5.0, 5.0], [1.0, 2.0, np.nan, 100.0], [0.0, -1.0, 1.0, 2.0]], dtype=np.float64)
+    z = _row_zscore_clipped(raw, clip=2.5)
+    assert np.all(np.isfinite(z))
+    assert np.all(z[0] == 0.0)
+    assert float(np.max(np.abs(z))) <= 2.5
+
+    # 2. Clean ablation labels in Figure 3 Panel C
+    assert _short_method_label("ablation_pretrained_residual_decoder_loso") == "Pretrained Residual Decoder (LOSO)"
+    assert _short_method_label("ablation_global_scalar_affine_loso") == "Global Scalar Affine (LOSO)"
+
+    # 3. Table 2 MUST use ONLY cellgemma_lusc_bulk_loso from cal_paired_stats even when tier2_paired_stats has tahoe ref
+    art = _make_full_synthetic_artifacts(tmp_path, include_npz=False)
+    art.tier2_paired_stats = pd.DataFrame(
+        [
+            {
+                "reference_method": "cellgemma_tahoe__raw_log2cpm",
+                "comparator_method": "B2_mean_shift_loso",
+                "stratum": "overall_unseen_primary",
+                "metric": "pearson_delta",
+                "mean_diff": -0.1418,
+                "p_adj": 1.36e-05,
+            }
+        ]
+    )
+    art.cal_paired_stats = pd.DataFrame(
+        [
+            {
+                "reference_method": "cellgemma_lusc_bulk_loso",
+                "comparator_method": "B2_mean_shift_loso",
+                "stratum": "overall_unseen_primary",
+                "metric": "pearson_delta",
+                "mean_diff": -0.0073,  # ref - comp = 0.1588 - 0.1661 -> Method - Ref = +0.0073
+                "p_adj": 0.42,
+            },
+            {
+                "reference_method": "cellgemma_lusc_bulk_loso",
+                "comparator_method": "cellgemma_tahoe__raw_log2cpm",
+                "stratum": "overall_unseen_primary",
+                "metric": "pearson_delta",
+                "mean_diff": 0.1344,  # ref - comp -> Method - Ref = -0.1344
+                "p_adj": 5.61e-06,
+            },
+        ]
+    )
+    t2 = build_table_2_performance(art)
+    col = "Paired Δ vs Ref / p_adj (BH-FDR)"
+    assert col in t2.columns
+    by_m = t2.set_index("Method / Decoder")[col].to_dict()
+    assert by_m["cellgemma_lusc_bulk_loso"] == "Ref: LUSC Bulk LOSO"
+    assert "+0.0073" in by_m["B2_mean_shift_loso"] and "vs LUSC Bulk LOSO" in by_m["B2_mean_shift_loso"]
+    assert "-0.1418" not in by_m["B2_mean_shift_loso"]  # tahoe ref must NEVER leak in!
+    assert "-0.1344" in by_m["cellgemma_tahoe__raw_log2cpm"]
+
+    # 4. Figure 3 Panel D omits HCC-15 from title when absent, includes it when cal_summary supplies it
+    art.cal_hcc15_audit = None
+    art.cal_summary = None
+    w_no_hc = render_figure_3(art, tmp_path / "f3_no_hc", formats=("svg",), dpi=100)
+    svg_no_hc = w_no_hc["svg"].read_text(encoding="utf-8")
+    assert "LOSO vs LOCO Parity vs Naive Pretrained" in svg_no_hc
+    assert "HCC-15" not in svg_no_hc
+
+    art.cal_summary = {"quarantined_hcc15_audit": {"mean_pearson_delta": 0.091}}
+    w_with_hc = render_figure_3(art, tmp_path / "f3_with_hc", formats=("svg",), dpi=100)
+    svg_with_hc = w_with_hc["svg"].read_text(encoding="utf-8")
+    assert "HCC-15" in svg_with_hc
+
+

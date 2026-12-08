@@ -226,7 +226,7 @@ def build_table_2_performance(artifacts: PaperArtifacts) -> pd.DataFrame:
                 "Pearson Δ [95% CI]": f"{cg_r:.4f}",
                 "Top-50 DirMatch": f"{dir50:.3f}" if np.isfinite(dir50) else "--",
                 "Cal. Slope / MSE": "--",
-                "Paired Δ / p_adj (BH-FDR)": f"+{cg_r - ms_r:.4f} vs B2 Mean-Shift",
+                "Paired Δ vs Ref / p_adj (BH-FDR)": f"{cg_r - ms_r:+.4f} vs B2 Mean-Shift",
             }
         )
         rows.append(
@@ -237,12 +237,11 @@ def build_table_2_performance(artifacts: PaperArtifacts) -> pd.DataFrame:
                 "Pearson Δ [95% CI]": f"{ms_r:.4f}",
                 "Top-50 DirMatch": "--",
                 "Cal. Slope / MSE": "--",
-                "Paired Δ / p_adj (BH-FDR)": "Reference baseline",
+                "Paired Δ vs Ref / p_adj (BH-FDR)": "Ref: B2 Mean-Shift",
             }
         )
 
     strat_frames = [df for df in (artifacts.tier2_benchmark_by_stratum, artifacts.cal_benchmark_by_stratum) if df is not None]
-    paired_frames = [df for df in (artifacts.tier2_paired_stats, artifacts.cal_paired_stats) if df is not None]
     if strat_frames:
         strat_all = pd.concat(strat_frames, ignore_index=True).drop_duplicates(subset=["method", "stratum"], keep="last")
         prim = strat_all[strat_all["stratum"] == "overall_unseen_primary"].copy()
@@ -251,7 +250,28 @@ def build_table_2_performance(artifacts: PaperArtifacts) -> pd.DataFrame:
         prim["pearson_delta_mean"] = pd.to_numeric(prim["pearson_delta_mean"], errors="coerce")
         prim = prim.dropna(subset=["pearson_delta_mean"]).sort_values("pearson_delta_mean", ascending=False)
 
-        paired_all = pd.concat(paired_frames, ignore_index=True) if paired_frames else pd.DataFrame()
+        # Enforce a SINGLE consistent Tier 2 paired reference baseline (preferring cellgemma_lusc_bulk_loso
+        # from cal_paired_stats so comparator deltas never mix two different reference methods!)
+        paired_src = pd.DataFrame()
+        t2_ref_method = "cellgemma_lusc_bulk_loso"
+        t2_ref_label = "LUSC Bulk LOSO"
+        if artifacts.cal_paired_stats is not None and not artifacts.cal_paired_stats.empty:
+            cal_p = artifacts.cal_paired_stats.copy()
+            if "reference_method" in cal_p.columns:
+                sub_ref = cal_p[cal_p["reference_method"].astype(str) == "cellgemma_lusc_bulk_loso"]
+                if not sub_ref.empty:
+                    paired_src = sub_ref
+                else:
+                    t2_ref_method = str(cal_p["reference_method"].iloc[0])
+                    t2_ref_label = t2_ref_method
+                    paired_src = cal_p[cal_p["reference_method"].astype(str) == t2_ref_method]
+        elif artifacts.tier2_paired_stats is not None and not artifacts.tier2_paired_stats.empty:
+            t2_p = artifacts.tier2_paired_stats.copy()
+            if "reference_method" in t2_p.columns:
+                t2_ref_method = str(t2_p["reference_method"].iloc[0])
+                t2_ref_label = t2_ref_method
+                paired_src = t2_p[t2_p["reference_method"].astype(str) == t2_ref_method]
+
         for _, r in prim.iterrows():
             m = str(r["method"])
             r_mean = float(r["pearson_delta_mean"])
@@ -263,19 +283,24 @@ def build_table_2_performance(artifacts: PaperArtifacts) -> pd.DataFrame:
             over = float(pd.to_numeric(r.get("overprediction_rate_mean", np.nan), errors="coerce"))
             cal_txt = f"slope={slope:.3f}, over={over:.3f}" if (np.isfinite(slope) and np.isfinite(over)) else (f"slope={slope:.3f}" if np.isfinite(slope) else "--")
 
-            p_txt = "--"
-            if not paired_all.empty and "comparator_method" in paired_all.columns:
-                p_sub = paired_all[
-                    (paired_all["comparator_method"].astype(str) == m)
-                    & (paired_all["metric"].astype(str) == "pearson_delta")
-                    & (paired_all["stratum"].astype(str).isin(["overall_unseen_primary", "overall_unseen_all"]))
-                ]
-                if not p_sub.empty:
-                    p_row = p_sub.iloc[0]
-                    p_val = float(pd.to_numeric(p_row.get("p_adj", np.nan), errors="coerce"))
-                    mdiff = float(pd.to_numeric(p_row.get("mean_diff", np.nan), errors="coerce"))
-                    if np.isfinite(p_val):
-                        p_txt = f"Δ={mdiff:+.4f}, p_adj={p_val:.3g}"
+            if m == t2_ref_method:
+                p_txt = f"Ref: {t2_ref_label}"
+            else:
+                p_txt = "--"
+                if not paired_src.empty and "comparator_method" in paired_src.columns:
+                    p_sub = paired_src[
+                        (paired_src["comparator_method"].astype(str) == m)
+                        & (paired_src["metric"].astype(str) == "pearson_delta")
+                        & (paired_src["stratum"].astype(str).isin(["overall_unseen_primary", "overall_unseen_all"]))
+                    ]
+                    if not p_sub.empty:
+                        p_row = p_sub.iloc[0]
+                        p_val = float(pd.to_numeric(p_row.get("p_adj", np.nan), errors="coerce"))
+                        # paired_method_comparisons computes mean_diff = ref - comp; negate for intuitive (Method - Ref)
+                        mdiff_ref_minus_comp = float(pd.to_numeric(p_row.get("mean_diff", np.nan), errors="coerce"))
+                        if np.isfinite(p_val) and np.isfinite(mdiff_ref_minus_comp):
+                            delta_method_minus_ref = -mdiff_ref_minus_comp
+                            p_txt = f"Δ={delta_method_minus_ref:+.4f}, p_adj={p_val:.3g} (vs {t2_ref_label})"
             rows.append(
                 {
                     "Tier / Stratum": "Tier 2: Unseen Bulk LUSC (Primary)",
@@ -284,7 +309,7 @@ def build_table_2_performance(artifacts: PaperArtifacts) -> pd.DataFrame:
                     "Pearson Δ [95% CI]": ci_txt,
                     "Top-50 DirMatch": f"{d50:.3f}" if np.isfinite(d50) else "--",
                     "Cal. Slope / MSE": cal_txt,
-                    "Paired Δ / p_adj (BH-FDR)": p_txt,
+                    "Paired Δ vs Ref / p_adj (BH-FDR)": p_txt,
                 }
             )
 
@@ -307,7 +332,7 @@ def build_table_2_performance(artifacts: PaperArtifacts) -> pd.DataFrame:
                     "Pearson Δ [95% CI]": f"{float(s['unseen_mean_pearson']):+.4f} (t_nk: {float(s['unseen_t_nk_mean_pearson']):+.4f})",
                     "Top-50 DirMatch": f"{float(s['unseen_mean_dir50']):.3f}",
                     "Cal. Slope / MSE": f"MSE={float(s['unseen_mean_mse']):.5f}",
-                    "Paired Δ / p_adj (BH-FDR)": f"Δ_leak={d_leak:+.4f} [{lo:+.3f}, {hi:+.3f}]",
+                    "Paired Δ vs Ref / p_adj (BH-FDR)": f"Δ_leak={d_leak:+.4f} [{lo:+.3f}, {hi:+.3f}] vs Unseen T/NK",
                 }
             )
 
