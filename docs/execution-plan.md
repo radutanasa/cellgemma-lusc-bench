@@ -179,7 +179,8 @@ cellgemma-lusc-bench/
 │   ├── inference/                               # parser, hf_runner, hf_quant_runner (batched nf4/TorchAO int8 + SHA-256 resume), vllm_runner (L4 cutlass guard, SHA-256 resume)
 │   ├── decoder/                                 # expression_decoder (2,619 params), pretrained_sweep, lusc_bulk_decoder
 │   ├── baselines/                               # cv_splits, mean_shift, residual_mlp, rhaister, lincs_cmap
-│   └── evaluation/                              # metrics, benchmark_eval (GSEAPrerankCache), tier3_clinical_eval, tier4_ablations (matched-M bf16 & strict Gate 6)
+│   ├── evaluation/                              # metrics, benchmark_eval (GSEAPrerankCache), tier3_clinical_eval, tier4_ablations (matched-M bf16 & strict Gate 6)
+│   └── visualization/                           # style (Okabe-Ito), loader (Drive/local), figures (1-5), tables (1-3 CSV/MD/LaTeX)
 ├── scripts/
 │   ├── run_tier1_smoke.py                       # Tier 1 SW 900 Gate 1 smoke test (L4)
 │   ├── run_tier1_sw900.py                       # Tier 1 SW 900 100-drug prep (CPU) + inference (L4)
@@ -189,7 +190,8 @@ cellgemma-lusc-bench/
 │   ├── run_tier2_lusc_bulk_decoder.py           # Tier 2 nested LOSO/LOCO LUSC bulk decoder calibration (CPU)
 │   ├── prepare_tier3_clinical.py                # Tier 3 Phase A prep, --rebuild-prompts-only & Gate 5 QC (CPU)
 │   ├── run_tier3_clinical.py                    # Tier 3 Phase B vLLM inference (L4) & Phase C multi-decoder eval (CPU)
-│   └── run_tier4_ablations.py                   # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
+│   ├── run_tier4_ablations.py                   # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
+│   └── generate_paper_figures_and_tables.py     # Deterministic Figures 1–5 (300 DPI PNG/PDF/SVG) & Tables 1–3 (CSV/MD/LaTeX)
 ├── notebooks/
 │   ├── 01_tier1_smoke_sw900.ipynb               # Tier 1 smoke test & Gate 1
 │   ├── 02_tier1_sw900_100drugs.ipynb            # Tier 1 100-drug prep & inference
@@ -197,8 +199,9 @@ cellgemma-lusc-bench/
 │   ├── 04_tier2_inference_and_baselines.ipynb   # Tier 2 inference, 6-decoder sweep & B1–B5 baselines
 │   ├── 05_tier2_lusc_bulk_decoder.ipynb         # Tier 2 bulk ExpressionDecoder nested LOSO/LOCO CV & Gate 4
 │   ├── 06_tier3_clinical_lusc.ipynb             # Tier 3 clinical prep, A2 prompt rebuild, L4 inference & CPU eval
-│   └── 07_tier4_ablations.ipynb                 # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
-└── tests/                                       # 154 offline CPU pytest unit tests (incl. AST/F821, RDKit SMILES, SHA-256 resume & dead-slot checks)
+│   ├── 07_tier4_ablations.ipynb                 # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
+│   └── 08_paper_figures_and_tables.ipynb        # CPU High-RAM generator for Figures 1–5, Tables 1–3 & zip archive
+└── tests/                                       # 159 offline CPU pytest unit tests (incl. AST/F821, RDKit SMILES, SHA-256 resume, dead-slot & viz checks)
 ```
 
 ---

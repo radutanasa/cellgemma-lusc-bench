@@ -25,6 +25,7 @@ TIER2_INF_NB_PATH = NOTEBOOKS_DIR / "04_tier2_inference_and_baselines.ipynb"
 TIER2_DEC_NB_PATH = NOTEBOOKS_DIR / "05_tier2_lusc_bulk_decoder.ipynb"
 TIER3_NB_PATH = NOTEBOOKS_DIR / "06_tier3_clinical_lusc.ipynb"
 TIER4_NB_PATH = NOTEBOOKS_DIR / "07_tier4_ablations.ipynb"
+PAPER_NB_PATH = NOTEBOOKS_DIR / "08_paper_figures_and_tables.ipynb"
 ALL_NOTEBOOKS = sorted(NOTEBOOKS_DIR.glob("*.ipynb"))
 
 
@@ -662,6 +663,49 @@ def test_tier4_notebook_split_phase_execution_has_no_undefined_names():
     ):
         code = "\n\n".join(f"# CELL {i}\n{cells_by_idx[i]}" for i in idxs)
         _assert_no_ruff_name_errors(code, label=label)
+
+
+def test_paper_figures_notebook_valid_nbformat_cpu_guardrails_and_cli_parity():
+    raw = json.loads(PAPER_NB_PATH.read_text(encoding="utf-8"))
+    assert raw["nbformat"] == 4
+    assert raw["nbformat_minor"] >= 5
+    assert isinstance(raw["cells"], list) and len(raw["cells"]) >= 6
+    assert "gpuType" not in raw["metadata"].get("colab", {})
+    assert raw["metadata"]["colab"]["name"] == "08_paper_figures_and_tables.ipynb"
+
+    nb = nbformat.reads(PAPER_NB_PATH.read_text(encoding="utf-8"), as_version=4)
+    nbformat.validate(nb)
+
+    cell_sources = ["".join(cell.get("source", [])) for cell in raw["cells"]]
+    full_source = "\n".join(cell_sources)
+    for token in (
+        "matplotlib>=3.9.0",
+        "seaborn>=0.13.0",
+        "pillow>=10.0.0",
+        "_warn_if_gpu_for_cpu_phase",
+        "_run_streaming",
+        "load_colab_secrets",
+        "ensure_drive_mounted",
+        "should_auto_unassign",
+        "unassign_colab_runtime",
+        "paper_figures_tables.zip",
+    ):
+        assert token in full_source
+
+    gen_parser = _load_script_parser("generate_paper_figures_and_tables.py")
+    gen_opts = {opt for act in gen_parser._actions for opt in act.option_strings}
+    code_cells = dict(_load_code_cells(PAPER_NB_PATH))
+    flags = _extract_cli_flags_from_code(code_cells[4])
+    assert flags and flags.issubset(gen_opts), f"Unexpected flags in Notebook 08 Cell 4: {flags - gen_opts}"
+
+    cell0_cmds = re.findall(r'colab exec[^\n]*-c "([^"]+)"', cell_sources[0])
+    assert len(cell0_cmds) == 1
+    tokens = shlex.split(cell0_cmds[0])
+    script_idx = next(i for i, t in enumerate(tokens) if t.endswith(".py"))
+    assert Path(tokens[script_idx]).name == "generate_paper_figures_and_tables.py"
+    parsed = gen_parser.parse_args(tokens[script_idx + 1 :])
+    assert parsed.dpi == 300
+
 
 
 

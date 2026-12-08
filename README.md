@@ -66,7 +66,8 @@ cellgemma-lusc-bench/
 │   ├── inference/                               # Signed +/-GENE parser, HF, batched HF quant (nf4/TorchAO int8) & prefix-cached vLLM runners
 │   ├── decoder/                                 # ExpressionDecoder (2,619 params), pretrained sweep, lusc_bulk_decoder
 │   ├── baselines/                               # B1 Zero-Delta, B2 Mean-Shift, B3 Residual MLP, B4 Rhaister, B5 LINCS CMap
-│   └── evaluation/                              # Tier 1–4 metrics, cached GSEA, bootstrap CIs, Wilcoxon BH-FDR, Delta_leak, Gate 6 ablations
+│   ├── evaluation/                              # Tier 1–4 metrics, cached GSEA, bootstrap CIs, Wilcoxon BH-FDR, Delta_leak, Gate 6 ablations
+│   └── visualization/                           # Okabe-Ito publication style, Drive/local loader, Figures 1–5 & Tables 1–3 (CSV/MD/LaTeX)
 ├── scripts/
 │   ├── run_tier1_smoke.py                       # Tier 1 SW 900 Gate 1 smoke test (L4)
 │   ├── run_tier1_sw900.py                       # Tier 1 SW 900 100-drug prep (CPU) + inference (L4)
@@ -76,7 +77,8 @@ cellgemma-lusc-bench/
 │   ├── run_tier2_lusc_bulk_decoder.py           # Tier 2 nested LOSO/LOCO LUSC bulk decoder calibration (CPU)
 │   ├── prepare_tier3_clinical.py                # Tier 3 Phase A prep, --rebuild-prompts-only & Gate 5 QC (CPU)
 │   ├── run_tier3_clinical.py                    # Tier 3 Phase B vLLM inference (L4) & Phase C multi-decoder eval (CPU)
-│   └── run_tier4_ablations.py                   # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
+│   ├── run_tier4_ablations.py                   # Tier 4 post-hoc CPU, T4 probe, batched L4 quant/sensitivity & Gate 6 eval
+│   └── generate_paper_figures_and_tables.py     # Deterministic Figures 1–5 (PNG/PDF/SVG) & Tables 1–3 (CSV/MD/LaTeX)
 ├── notebooks/
 │   ├── 01_tier1_smoke_sw900.ipynb
 │   ├── 02_tier1_sw900_100drugs.ipynb
@@ -84,8 +86,9 @@ cellgemma-lusc-bench/
 │   ├── 04_tier2_inference_and_baselines.ipynb
 │   ├── 05_tier2_lusc_bulk_decoder.ipynb
 │   ├── 06_tier3_clinical_lusc.ipynb
-│   └── 07_tier4_ablations.ipynb
-└── tests/                                       # 154 offline CPU pytest unit tests
+│   ├── 07_tier4_ablations.ipynb
+│   └── 08_paper_figures_and_tables.ipynb
+└── tests/                                       # 159 offline CPU pytest unit tests
 ```
 
 ## Setup & Execution
@@ -127,7 +130,7 @@ colab exec -s t3-eval -c "PYTHONUNBUFFERED=1 python /content/cellgemma-lusc-benc
 colab stop -s t3-eval
 ```
 
-**Colab Web UI:** Open `notebooks/01`–`07` directly from GitHub (`File -> Open notebook -> GitHub -> radutanasa/cellgemma-lusc-bench`), add `HF_TOKEN` (and `GITHUB_TOKEN` if private) in Colab Secrets, select the matching runtime (CPU High-RAM vs T4 vs L4), and run the phase cells (in Notebook 06, select `RUN_PHASE` in `{"A_CPU_PREP", "A2_REBUILD_PROMPTS", "B_L4_INFERENCE", "C_CPU_EVAL", "ALL"}`; in Notebook 07, select `RUN_PHASE` in `{"A_POSTHOC_CPU", "B_T4_PROBE", "C_L4_ALL", "C_QUANT_L4", "C_SENSITIVITY_L4", "D_EVAL_CPU", "ALL"}`).
+**Colab Web UI:** Open `notebooks/01`–`08` directly from GitHub (`File -> Open notebook -> GitHub -> radutanasa/cellgemma-lusc-bench`), add `HF_TOKEN` (and `GITHUB_TOKEN` if private) in Colab Secrets, select the matching runtime (CPU High-RAM vs T4 vs L4), and run the phase cells (in Notebook 06, select `RUN_PHASE` in `{"A_CPU_PREP", "A2_REBUILD_PROMPTS", "B_L4_INFERENCE", "C_CPU_EVAL", "ALL"}`; in Notebook 07, select `RUN_PHASE` in `{"A_POSTHOC_CPU", "B_T4_PROBE", "C_L4_ALL", "C_QUANT_L4", "C_SENSITIVITY_L4", "D_EVAL_CPU", "ALL"}`; run Notebook 08 on CPU High-RAM to render all 5 publication figures & 3 tables into `paper_figures_tables.zip`).
 
 ## References & License
 
